@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import textwrap
+import urllib.request
 import uuid
 
 import aiohttp
@@ -48,23 +49,56 @@ dp = Dispatcher(storage=MemoryStorage())
 # Временное хранилище текстов аудиосказок для кнопки «Показать текст»
 AUDIO_TEXTS: dict[str, str] = {}
 
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+FONT_BOLD_PATH = os.path.join(FONT_DIR, "Roboto-Bold.ttf")
+FONT_BOLD_URLS = [
+    "https://github.com/google/fonts/raw/main/apache/roboto/static/Roboto-Bold.ttf",
+    "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
+]
+
 FONT_CANDIDATES_BOLD = [
+    FONT_BOLD_PATH,
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
 ]
 FONT_CANDIDATES_REG = [
+    FONT_BOLD_PATH,
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
 ]
 
 
+def ensure_cyrillic_font():
+    if os.path.exists(FONT_BOLD_PATH) and os.path.getsize(FONT_BOLD_PATH) > 10000:
+        return
+    os.makedirs(FONT_DIR, exist_ok=True)
+    for url in FONT_BOLD_URLS:
+        try:
+            logging.info("Скачиваю шрифт с кириллицей: %s", url)
+            urllib.request.urlretrieve(url, FONT_BOLD_PATH)
+            if os.path.getsize(FONT_BOLD_PATH) > 10000:
+                logging.info("Шрифт успешно скачан: %s", FONT_BOLD_PATH)
+                return
+        except Exception as e:
+            logging.warning("Не удалось скачать шрифт с %s: %s", url, e)
+
+
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG
     for path in candidates:
         if os.path.exists(path):
-            return ImageFont.truetype(path, size=size)
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception as e:
+                logging.warning("Не удалось открыть шрифт %s: %s", path, e)
+    ensure_cyrillic_font()
+    if os.path.exists(FONT_BOLD_PATH):
+        try:
+            return ImageFont.truetype(FONT_BOLD_PATH, size=size)
+        except Exception as e:
+            logging.warning("Не удалось открыть скачанный шрифт: %s", e)
     logging.warning("Не найден системный шрифт с кириллицей, использую стандартный.")
     return ImageFont.load_default()
 
@@ -280,16 +314,23 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         "Требования к полям JSON:\n"
         "- title: короткое яркое название комикса на русском (до 4–5 слов, без кавычек).\n"
         "- badge: короткая подпись на плашке обложки на русском (например, «СПЕЦВЫПУСК», «ПОДАРОК» или «ГЕРОЙ ДНЯ»).\n"
-        "- style_en: описание визуального стиля на английском языке на основе пожелания из анкеты. "
-        "Если стилистика в анкете НЕ указана, верни: "
-        "'Vibrant modern children's comic book illustration, clean bold outlines, warm colors, expressive characters'.\n"
-        "- hero_description_en: подробное описание внешности ребёнка на английском (пол, возраст, волосы, глаза, одежда) — оно будет повторяться в каждом кадре.\n"
-        "- cover_prompt_en: описание динамичной сцены для обложки на английском (без текста, букв и облачков).\n"
+        "- style_en: описание ЕДИНОГО визуального стиля на английском на основе пожелания из анкеты. "
+        "Обязательно укажи конкретную технику линий, покраски и палитры (например, для советского мультика: "
+        "'Classic Soviet hand-drawn cartoon illustration, Soyuzmultfilm style, clean consistent dark brown outlines, "
+        "soft flat gouache colors, warm muted retro palette, simple expressive faces'). "
+        "Если стилистика не указана, верни: "
+        "'Modern children's comic book illustration, clean consistent black ink outlines, flat vibrant cel-shaded colors, warm friendly palette'.\n"
+        "- hero_description_en: ОЧЕНЬ конкретное и НЕИЗМЕННОЕ описание героя на английском: "
+        "пол, возраст, точный цвет и длина волос, цвет глаз, и ОДИН конкретный наряд с точными цветами "
+        "(ЗАПРЕЩЕНО писать расплывчато 'hoodie with a print' или 'patterned shirt' — вместо этого всегда конкретизируй, "
+        "например: 'wearing a solid bright blue hoodie with one small yellow star on the chest, dark navy jeans, and white sneakers'). "
+        "Одежда должна быть ОДНА И ТА ЖЕ для обложки и всех 4 кадров!\n"
+        "- cover_prompt_en: описание динамичной сцены для обложки на английском (НЕ меняй одежду героя, без текста, букв и облачков).\n"
         "- В hero_description_en, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
         "реальные торговые марки и имена героев Marvel/DC/Disney (Iron Man, Spider-Man и т. п.). "
         "Заменяй их на похожее описание без названий (например, 'friendly superhero in red and gold armor').\n"
         "- panels: массив ровно из 4 объектов (завязка → смелый шаг / действие → кульминация / преодоление → финал), у каждого:\n"
-        "    - prompt_en: описание сцены кадра на английском (без текста, букв и облачков).\n"
+        "    - prompt_en: описание сцены кадра на английском (НЕ переодевай героя, описывай только позу, эмоцию и фон; без текста, букв и облачков).\n"
         "    - dialogue_ru: короткая, живая реплика на русском языке (1 предложение, максимум 65 символов, без кавычек и без слова 'говорит').\n"
         "Пиши чистым грамотным русским языком. Верни ТОЛЬКО валидный JSON."
     )
@@ -393,7 +434,7 @@ def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
     draw.text((bx1 + 32, by1 + 12), badge_text, font=badge_font, fill=(255, 255, 255))
 
     # Заголовок комикса
-    title_font = load_font(68, bold=True)
+    title_font = load_font(64, bold=True)
     wrapped = textwrap.wrap(title.upper(), width=18)
     title_y = 165
     for line in wrapped[:2]:
@@ -419,7 +460,7 @@ def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
     panel_w = x2 - x1
     bubble_margin = 18
     bubble_max_w = panel_w - bubble_margin * 2
-    font = load_font(28, bold=True)
+    font = load_font(26, bold=True)
 
     lines = textwrap.wrap(text.strip(), width=26)
     if not lines:
@@ -706,18 +747,19 @@ async def got_survey(message: Message, state: FSMContext):
             script = await generate_comic_script(message.text or "", mode=key)
             comic_title = script.get("title", "Твой мини-герой")
             badge = script.get("badge", "СПЕЦВЫПУСК")
-            hero_en = script.get("hero_description_en", "a cheerful child")
+            hero_en = script.get("hero_description_en", "a cheerful child wearing a solid blue hoodie, dark jeans, and white sneakers")
             style_en = script.get(
                 "style_en",
-                "Vibrant modern children's comic book illustration, clean bold outlines, warm colors, expressive characters",
+                "Modern children's comic book illustration, clean consistent black ink outlines, flat vibrant cel-shaded colors",
             )
-            style_suffix = (
-                f"{style_en}, consistent character design. "
-                "NO text, NO letters, NO words, NO speech bubbles, NO captions."
+            prompt_prefix = (
+                f"STYLE: {style_en}. "
+                f"CHARACTER (keep identical appearance and exact same outfit): {hero_en}. "
             )
+            prompt_suffix = " NO text, NO letters, NO words, NO speech bubbles, NO captions."
 
             await wait_msg.edit_text("🎨 Рисую обложку (шаг 2 из 6)...")
-            cover_prompt = f"{script.get('cover_prompt_en', '')}. Main character: {hero_en}. {style_suffix}"
+            cover_prompt = f"{prompt_prefix}SCENE: {script.get('cover_prompt_en', '')}.{prompt_suffix}"
             cover_raw = await generate_image_bytes(cover_prompt)
 
             panels = script.get("panels", [])[:4]
@@ -728,7 +770,7 @@ async def got_survey(message: Message, state: FSMContext):
             dialogues = []
             for idx, panel in enumerate(panels):
                 await wait_msg.edit_text(f"🎨 Рисую кадр {idx + 1} из 4 (шаг {idx + 3} из 6)...")
-                p_prompt = f"{panel.get('prompt_en', '')}. Main character: {hero_en}. {style_suffix}"
+                p_prompt = f"{prompt_prefix}SCENE: {panel.get('prompt_en', '')}.{prompt_suffix}"
                 img_bytes = await generate_image_bytes(p_prompt)
                 panel_imgs.append(img_bytes)
                 dialogues.append(panel.get("dialogue_ru", ""))
@@ -757,6 +799,7 @@ async def got_survey(message: Message, state: FSMContext):
 
 
 async def main():
+    ensure_cyrillic_font()
     await dp.start_polling(bot)
 
 
