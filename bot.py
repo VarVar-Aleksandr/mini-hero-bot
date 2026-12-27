@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -24,7 +25,12 @@ if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
 
 PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
+PROXYAPI_TTS_URL = "https://api.proxyapi.ru/openai/v1/audio/speech"
+
 TEXT_MODEL = "gpt-4o"
+TTS_MODEL = "tts-1"
+TTS_VOICE = "shimmer"  # мягкий, спокойный женский голос
+TTS_SPEED = 0.9        # чуть медленнее, для убаюкивающего эффекта
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -82,11 +88,23 @@ def story_tariff_menu() -> InlineKeyboardMarkup:
     )
 
 
-async def generate_story(survey_text: str, story_index: int = 0, used_titles: list[str] | None = None) -> str:
+async def generate_story(
+    survey_text: str,
+    story_index: int = 0,
+    used_titles: list[str] | None = None,
+    for_audio: bool = False,
+) -> str:
     if not PROXYAPI_KEY:
         raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
 
-    mood = STORY_MODES[story_index % len(STORY_MODES)]
+    if for_audio:
+        mood = (
+            "нежная, уютная, спокойная сказка для прослушивания перед сном, "
+            "с мягким темпом и доброй, убаюкивающей концовкой"
+        )
+    else:
+        mood = STORY_MODES[story_index % len(STORY_MODES)]
+
     avoid_block = ""
     if used_titles:
         avoid_block = (
@@ -106,6 +124,7 @@ async def generate_story(survey_text: str, story_index: int = 0, used_titles: li
         "- Вплетай детали из анкеты (внешность, характер, увлечения, любимого героя/животное) естественно в действие и диалоги, а не списком в начале.\n"
         "- Добавь живые диалоги, лёгкий юмор, неожиданный поворот и тёплую, ненавязчивую концовку.\n"
         "- Пиши на безупречном, естественном русском языке без опечаток, склеенных слов и странных оборотов.\n"
+        "- Тщательно проверяй сочетаемость слов, падежи, предлоги и слитное/раздельное написание «не».\n"
         "- Первую строку (название) пиши обычным текстом, без звёздочек ** и кавычек.\n"
         "- Объём: 500–600 слов (примерно 3200–3700 символов), строго без markdown-звёздочек."
         f"{avoid_block}"
@@ -135,6 +154,36 @@ async def generate_story(survey_text: str, story_index: int = 0, used_titles: li
                 raise RuntimeError(f"Ошибка API ({resp.status})")
             text = data["choices"][0]["message"]["content"].strip()
             return text.replace("**", "")
+
+
+async def generate_audio(text: str) -> bytes:
+    if not PROXYAPI_KEY:
+        raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
+
+    # Лимит одного запроса к TTS — 4096 символов
+    safe_text = text[:4000]
+
+    payload = {
+        "model": TTS_MODEL,
+        "input": safe_text,
+        "voice": TTS_VOICE,
+        "speed": TTS_SPEED,
+        "response_format": "mp3",
+    }
+
+    headers = {
+        "Authorization": f"Bearer {PROXYAPI_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(PROXYAPI_TTS_URL, headers=headers, json=payload) as resp:
+            if resp.status != 200:
+                err_text = await resp.text()
+                logging.error("ProxyAPI TTS error %s: %s", resp.status, err_text)
+                raise RuntimeError(f"Ошибка озвучки ({resp.status})")
+            return await resp.read()
 
 
 @dp.message(CommandStart())
@@ -258,10 +307,36 @@ async def got_survey(message: Message, state: FSMContext):
             )
         return
 
+    if key == "audio":
+        wait_msg = await message.answer("✨ Пишу уютную сказку перед сном (шаг 1 из 2)...")
+        try:
+            story = await generate_story(message.text or "", for_audio=True)
+            first_line = story.splitlines()[0].strip() if story else "Персональная сказка"
+
+            await wait_msg.edit_text("🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...")
+            audio_bytes = await generate_audio(story)
+            audio_file = BufferedInputFile(audio_bytes, filename="mini_hero_story.mp3")
+
+            await wait_msg.delete()
+            await message.answer_audio(
+                audio=audio_file,
+                title=first_line,
+                performer="Твой мини-герой",
+                caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
+            )
+            await message.answer(story, reply_markup=main_menu())
+        except Exception as e:
+            logging.exception("Audio story generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать аудиосказку ({e}).\n"
+                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY."
+            )
+        return
+
     await message.answer(
         f"✅ Анкета для «{title}» принята!\n\n"
         "Этот формат подключим следующим шагом — пока можно протестировать "
-        "готовый раздел «Сказка (текст)».",
+        "разделы «Сказка (текст)» и «Сказка (аудио)».",
         reply_markup=main_menu(),
     )
 
