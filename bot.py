@@ -9,15 +9,17 @@ import uuid
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BotCommand,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -38,6 +40,10 @@ TEXT_MODEL = "gpt-4o"
 TTS_MODEL = "elevenlabs/eleven-v4-turbo"
 TTS_VOICE = "sarah"
 IMAGE_MODEL = "recraft/recraft-v4.1-flash-v2"
+
+# Диапазон страниц комикса (не считая обложки)
+MIN_COMIC_PAGES = 6
+MAX_COMIC_PAGES = 7
 
 # Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
 OFFER_URL = ""
@@ -61,7 +67,7 @@ def _find_font_path(bold: bool = True) -> str | None:
 
     candidates = []
 
-    # 1. Ищем встроенный шрифт с кириллицей внутри matplotlib (100% без интернета)
+    # 1. Встроенный шрифт с кириллицей внутри matplotlib (без интернета)
     try:
         import matplotlib
 
@@ -95,7 +101,7 @@ def _find_font_path(bold: bool = True) -> str | None:
             logging.info("Использую шрифт с кириллицей: %s", path)
             return path
 
-    # 3. Если пути нестандартные — пробуем найти любой DejaVuSans в системе
+    # 3. Резервный поиск DejaVuSans в системе
     for root_dir in ("/usr/share/fonts", "/usr/local/share/fonts"):
         if not os.path.isdir(root_dir):
             continue
@@ -106,7 +112,7 @@ def _find_font_path(bold: bool = True) -> str | None:
                     found = os.path.join(dirpath, name)
                     _RESOLVED_FONT_BOLD = found
                     return found
-                if not bold and "dejavusans.ttf" == low:
+                if not bold and low == "dejavusans.ttf":
                     found = os.path.join(dirpath, name)
                     _RESOLVED_FONT_REG = found
                     return found
@@ -196,6 +202,7 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
             [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
+            [InlineKeyboardButton(text="🔄 Перезапустить бота", callback_data="back_main")],
         ]
     )
 
@@ -326,7 +333,7 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
 
     if mode == "gift":
         mode_desc = (
-            "праздничный подарочный комикс. Строго учитывай указанный в анкете ЖАНР "
+            "праздничный подарочный комикс-приключение. Строго учитывай указанный в анкете ЖАНР "
             "(если он указан) и повод/пожелание."
         )
     else:
@@ -340,30 +347,44 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         )
 
     system_prompt = (
-        f"Ты сценарист детских комиксов проекта «Твой мини-герой». Создай {mode_desc} "
-        "в формате СТРОГОГО JSON (обложка + 1 страница из 4 кадров).\n"
+        f"Ты талантливый сценарист детских комиксов проекта «Твой мини-герой». Создай полноценный {mode_desc} "
+        f"в формате СТРОГОГО JSON: обложка + {MIN_COMIC_PAGES} ИЛИ {MAX_COMIC_PAGES} страниц (выбери сам, сколько лучше для темпа и глубины сюжета), "
+        "по 4 кадра на каждой странице.\n"
+        "Сюжетная дуга по страницам:\n"
+        "- Страница 1: яркое знакомство с героем и завязка/проблема.\n"
+        "- Страница 2: появление помощника или препятствия, первая попытка.\n"
+        "- Страница 3: развитие приключения и неожиданный поворот.\n"
+        "- Страница 4: испытание, сомнение или забавная трудность.\n"
+        "- Страница 5: смелый шаг и кульминация.\n"
+        "- Страница 6 (и 7, если история требует большего размаха): победа и тёплый, вдохновляющий финал.\n\n"
         "Требования к полям JSON:\n"
-        "- title: короткое яркое название комикса на русском (до 4–5 слов, без кавычек).\n"
-        "- badge: короткая подпись на плашке обложки на русском (например, «СПЕЦВЫПУСК», «ПОДАРОК» или «ГЕРОЙ ДНЯ»).\n"
+        "- title: короткое яркое, журнальное название комикса на русском (до 4–5 слов, без кавычек).\n"
+        "- subtitle: короткий цепляющий подзаголовок на русском (до 5–6 слов, например, «История одной большой победы» или «Подарочный выпуск ко дню рождения»).\n"
         "- style_en: описание ЕДИНОГО визуального стиля на английском на основе пожелания из анкеты. "
         "Обязательно укажи конкретную технику линий, покраски и палитры (например, для советского мультика: "
         "'Classic Soviet hand-drawn cartoon illustration, Soyuzmultfilm style, clean consistent dark brown outlines, "
         "soft flat gouache colors, warm muted retro palette, simple expressive faces'). "
         "Если стилистика не указана, верни: "
         "'Modern children's comic book illustration, clean consistent black ink outlines, flat vibrant cel-shaded colors, warm friendly palette'.\n"
-        "- hero_description_en: ОЧЕНЬ конкретное и НЕИЗМЕННОЕ описание героя на английском: "
+        "- hero_description_en: ОЧЕНЬ конкретное и НЕИЗМЕННОЕ описание главного героя на английском: "
         "пол, возраст, точный цвет и длина волос, цвет глаз, и ОДИН конкретный наряд с точными цветами "
-        "(ЗАПРЕЩЕНО писать расплывчато 'hoodie with a print' или 'patterned shirt' — вместо этого всегда конкретизируй, "
-        "например: 'wearing a solid bright blue hoodie with one small yellow star on the chest, dark navy jeans, and white sneakers'). "
-        "Одежда должна быть ОДНА И ТА ЖЕ для обложки и всех 4 кадров!\n"
-        "- cover_prompt_en: описание динамичной сцены для обложки на английском (НЕ меняй одежду героя, без текста, букв и облачков).\n"
-        "- В hero_description_en, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
+        "(ЗАПРЕЩЕНО писать расплывчато 'hoodie with a print' — всегда конкретизируй, например: "
+        "'wearing a solid bright blue hoodie with one small yellow star on the chest, dark navy jeans, and white sneakers').\n"
+        "- secondary_characters: объект с 1–2 второстепенными персонажами, которые логично помогают или мешают герою в этой ситуации "
+        "(например, {\"mom\": \"...\", \"lazy_monster\": \"...\"} или {\"doctor\": \"...\", \"mom\": \"...\"}). "
+        "Для КАЖДОГО пропиши короткий ключ на латинице и ОЧЕНЬ конкретное неизменное описание внешности и ОДНОГО наряда на английском.\n"
+        "- cover_characters: массив ключей персонажей для обложки (максимум 2, обязательно включи \"hero\").\n"
+        "- cover_prompt_en: описание динамичной, зрелищной сцены для обложки на английском (НЕ меняй одежду персонажей, без текста, букв и облачков).\n"
+        "- В hero_description_en, secondary_characters, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
         "реальные торговые марки и имена героев Marvel/DC/Disney (Iron Man, Spider-Man и т. п.). "
         "Заменяй их на похожее описание без названий (например, 'friendly superhero in red and gold armor').\n"
-        "- panels: массив ровно из 4 объектов (завязка → смелый шаг / действие → кульминация / преодоление → финал), у каждого:\n"
-        "    - prompt_en: описание сцены кадра на английском (НЕ переодевай героя, описывай только позу, эмоцию и фон; без текста, букв и облачков).\n"
-        "    - dialogue_ru: короткая, живая реплика на русском языке (1 предложение, максимум 65 символов, без кавычек и без слова 'говорит').\n"
-        "Пиши чистым грамотным русским языком. Верни ТОЛЬКО валидный JSON."
+        f"- pages: массив из {MIN_COMIC_PAGES} или {MAX_COMIC_PAGES} объектов, у каждого поле panels — массив РОВНО из 4 объектов:\n"
+        "    - characters_in_panel: массив ключей персонажей, которые присутствуют В ЭТОМ кадре "
+        "(используй \"hero\" и/или ключи из secondary_characters; максимум 2 персонажа в одном кадре, чтобы картинка была чёткой).\n"
+        "    - prompt_en: описание сцены кадра на английском (НЕ переодевай персонажей, описывай только действие, позу, эмоцию и фон; без текста, букв и облачков).\n"
+        "    - dialogue_ru: живая, интересная реплика или короткий диалог на русском языке "
+        "(2–3 коротких предложения, объём 80–145 символов, без кавычек; если говорят двое — можно через имя, например: «Мама: Попробуем вместе! Саша: Хорошо, я справлюсь!»).\n"
+        "Пиши чистым, грамотным, увлекательным русским языком. Верни ТОЛЬКО валидный JSON."
     )
 
     payload = {
@@ -374,7 +395,7 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         ],
         "response_format": {"type": "json_object"},
         "temperature": 0.65,
-        "max_tokens": 1200,
+        "max_tokens": 5800,
     }
 
     headers = {
@@ -382,7 +403,7 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         "Content-Type": "application/json",
     }
 
-    timeout = aiohttp.ClientTimeout(total=90)
+    timeout = aiohttp.ClientTimeout(total=180)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(PROXYAPI_URL, headers=headers, json=payload) as resp:
             data = await resp.json()
@@ -434,60 +455,128 @@ async def generate_image_bytes(prompt: str) -> bytes:
             raise RuntimeError("API не вернул изображение")
 
 
-def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
+def format_characters_block(char_keys: list[str], hero_en: str, secondary_chars: dict) -> str:
+    descriptions = []
+    if not isinstance(char_keys, list) or not char_keys:
+        char_keys = ["hero"]
+
+    seen = set()
+    for key in char_keys[:2]:
+        k = str(key).strip()
+        if k in seen:
+            continue
+        seen.add(k)
+        if k == "hero":
+            descriptions.append(f"Main hero: {hero_en}")
+        elif isinstance(secondary_chars, dict) and k in secondary_chars:
+            descriptions.append(f"Supporting character ({k}): {secondary_chars[k]}")
+
+    if not descriptions:
+        descriptions.append(f"Main hero: {hero_en}")
+
+    return " | ".join(descriptions)
+
+
+def build_cover_image(cover_bytes: bytes, title: str, subtitle: str) -> Image.Image:
     W, H = 1240, 1754
-    canvas = Image.new("RGB", (W, H), (255, 249, 235))
+    canvas = Image.new("RGB", (W, H), (255, 246, 224))
     draw = ImageDraw.Draw(canvas)
 
-    draw.rectangle([28, 28, W - 28, H - 28], outline=(24, 24, 32), width=10)
+    # Внешняя и внутренняя журнальные рамки
+    draw.rectangle([22, 22, W - 22, H - 22], outline=(24, 24, 32), width=10)
+    draw.rectangle([38, 38, W - 38, H - 38], outline=(230, 57, 70), width=4)
 
-    art = Image.open(io.BytesIO(cover_bytes)).convert("RGB")
-    art_box_x1, art_box_y1 = 68, 340
-    art_box_x2, art_box_y2 = W - 68, H - 150
+    # Жёстко закреплённая плашка СПЕЦВЫПУСК с тенью
+    badge_text = "СПЕЦВЫПУСК"
+    badge_font = load_font(36, bold=True)
+    bb = draw.textbbox((0, 0), badge_text, font=badge_font)
+    bw = bb[2] - bb[0] + 76
+    bh = bb[3] - bb[1] + 28
+    bx1 = (W - bw) // 2
+    by1 = 62
+    draw.rounded_rectangle([bx1 + 6, by1 + 6, bx1 + bw + 6, by1 + bh + 6], radius=26, fill=(24, 24, 32))
+    draw.rounded_rectangle([bx1, by1, bx1 + bw, by1 + bh], radius=26, fill=(230, 57, 70), outline=(24, 24, 32), width=5)
+    draw.text((bx1 + 38, by1 + 11), badge_text, font=badge_font, fill=(255, 255, 255))
+
+    # Заголовок комикса с объёмной тенью и обводкой
+    title_font = load_font(68, bold=True)
+    wrapped_title = textwrap.wrap(title.upper(), width=17)[:2]
+    title_y = 158
+    for line in wrapped_title:
+        tb = draw.textbbox((0, 0), line, font=title_font, stroke_width=4)
+        tw = tb[2] - tb[0]
+        tx = (W - tw) // 2
+        draw.text((tx + 5, title_y + 5), line, font=title_font, fill=(24, 24, 32))
+        draw.text(
+            (tx, title_y),
+            line,
+            font=title_font,
+            fill=(255, 196, 46),
+            stroke_width=4,
+            stroke_fill=(24, 24, 32),
+        )
+        title_y += (tb[3] - tb[1]) + 16
+
+    # Подзаголовок
+    sub_text = (subtitle or "Персональная история • Выпуск №1").strip()
+    sub_font = load_font(28, bold=True)
+    sb = draw.textbbox((0, 0), sub_text, font=sub_font)
+    sw = sb[2] - sb[0]
+    sub_y = max(title_y + 6, 316)
+    if sw > W - 140:
+        sub_lines = textwrap.wrap(sub_text, width=38)[:2]
+        for sline in sub_lines:
+            slb = draw.textbbox((0, 0), sline, font=sub_font)
+            slw = slb[2] - slb[0]
+            draw.text(((W - slw) // 2, sub_y), sline, font=sub_font, fill=(55, 65, 81))
+            sub_y += (slb[3] - slb[1]) + 6
+    else:
+        draw.text(((W - sw) // 2, sub_y), sub_text, font=sub_font, fill=(55, 65, 81))
+        sub_y += (sb[3] - sb[1]) + 10
+
+    # Иллюстрация обложки с рамкой и тенью
+    art_box_x1, art_box_y1 = 68, max(sub_y + 24, 378)
+    art_box_x2, art_box_y2 = W - 68, H - 140
     art_w = art_box_x2 - art_box_x1
     art_h = art_box_y2 - art_box_y1
+
+    art = Image.open(io.BytesIO(cover_bytes)).convert("RGB")
     art_fit = ImageOps.fit(art, (art_w, art_h), method=Image.Resampling.LANCZOS)
+    draw.rectangle([art_box_x1 + 10, art_box_y1 + 10, art_box_x2 + 10, art_box_y2 + 10], fill=(24, 24, 32))
     canvas.paste(art_fit, (art_box_x1, art_box_y1))
     draw.rectangle([art_box_x1, art_box_y1, art_box_x2, art_box_y2], outline=(24, 24, 32), width=8)
 
-    badge_text = (badge or "СПЕЦВЫПУСК").upper()
-    badge_font = load_font(38, bold=True)
-    bb = draw.textbbox((0, 0), badge_text, font=badge_font)
-    bw = bb[2] - bb[0] + 64
-    bh = bb[3] - bb[1] + 28
-    bx1 = (W - bw) // 2
-    by1 = 68
-    draw.rounded_rectangle([bx1, by1, bx1 + bw, by1 + bh], radius=24, fill=(230, 57, 70), outline=(24, 24, 32), width=5)
-    draw.text((bx1 + 32, by1 + 12), badge_text, font=badge_font, fill=(255, 255, 255))
-
-    title_font = load_font(64, bold=True)
-    wrapped = textwrap.wrap(title.upper(), width=18)
-    title_y = 165
-    for line in wrapped[:2]:
-        tb = draw.textbbox((0, 0), line, font=title_font)
-        tw = tb[2] - tb[0]
-        tx = (W - tw) // 2
-        draw.text((tx, title_y), line, font=title_font, fill=(24, 24, 32))
-        title_y += (tb[3] - tb[1]) + 18
-
-    footer_font = load_font(32, bold=True)
-    footer_text = "ТВОЙ МИНИ-ГЕРОЙ"
+    # Нижняя плашка журнала
+    footer_font = load_font(30, bold=True)
+    footer_text = "ТВОЙ МИНИ-ГЕРОЙ  •  ВЫПУСК №1"
     fb = draw.textbbox((0, 0), footer_text, font=footer_font)
     fw = fb[2] - fb[0]
-    draw.text(((W - fw) // 2, H - 108), footer_text, font=footer_font, fill=(90, 90, 100))
+    draw.text(((W - fw) // 2, H - 98), footer_text, font=footer_font, fill=(40, 40, 52))
 
-    out = io.BytesIO()
-    canvas.save(out, format="JPEG", quality=92)
-    return out.getvalue()
+    return canvas
 
 
 def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, text: str):
-    panel_w = x2 - x1
-    bubble_margin = 18
-    bubble_max_w = panel_w - bubble_margin * 2
-    font = load_font(26, bold=True)
+    clean_text = text.strip()
+    if not clean_text:
+        return
 
-    lines = textwrap.wrap(text.strip(), width=26)
+    panel_w = x2 - x1
+    bubble_margin = 16
+    bubble_max_w = panel_w - bubble_margin * 2
+
+    if len(clean_text) <= 75:
+        font_size = 24
+        wrap_width = 27
+    elif len(clean_text) <= 115:
+        font_size = 21
+        wrap_width = 32
+    else:
+        font_size = 19
+        wrap_width = 36
+
+    font = load_font(font_size, bold=True)
+    lines = textwrap.wrap(clean_text, width=wrap_width)
     if not lines:
         return
 
@@ -500,16 +589,21 @@ def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
         max_line_w = max(max_line_w, lw)
         line_heights.append(lh)
 
-    pad_x, pad_y = 22, 14
+    pad_x, pad_y = 20, 13
     bw = min(bubble_max_w, max_line_w + pad_x * 2)
-    bh = sum(line_heights) + (len(lines) - 1) * 8 + pad_y * 2
+    bh = sum(line_heights) + (len(lines) - 1) * 6 + pad_y * 2
 
     bx1 = x1 + (panel_w - bw) // 2
-    by1 = y1 + 18
+    by1 = y1 + 14
     bx2 = bx1 + bw
     by2 = by1 + bh
 
-    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=24, fill=(255, 255, 255), outline=(20, 20, 28), width=4)
+    # Белое облачко с чёрной рамкой и классическим «хвостиком»
+    tail_x = bx1 + bw // 2
+    tail_pts = [(tail_x - 14, by2 - 2), (tail_x + 14, by2 - 2), (tail_x - 4, by2 + 20)]
+    draw.polygon(tail_pts, fill=(255, 255, 255), outline=(20, 20, 28))
+    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=22, fill=(255, 255, 255), outline=(20, 20, 28), width=4)
+    draw.polygon([(tail_x - 11, by2 - 4), (tail_x + 11, by2 - 4), (tail_x - 3, by2 + 15)], fill=(255, 255, 255))
 
     ty = by1 + pad_y
     for i, line in enumerate(lines):
@@ -517,10 +611,10 @@ def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
         lw = bb[2] - bb[0]
         tx = bx1 + (bw - lw) // 2
         draw.text((tx, ty), line, font=font, fill=(20, 20, 28))
-        ty += line_heights[i] + 8
+        ty += line_heights[i] + 6
 
 
-def build_page_a4(panel_images: list[bytes], dialogues: list[str], page_num: int = 1) -> bytes:
+def build_page_image(panel_images: list[bytes], dialogues: list[str], page_num: int = 1) -> Image.Image:
     W, H = 1240, 1754
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
@@ -555,9 +649,26 @@ def build_page_a4(panel_images: list[bytes], dialogues: list[str], page_num: int
     pw = pb[2] - pb[0]
     draw.text(((W - pw) // 2, H - 64), p_text, font=page_font, fill=(90, 90, 100))
 
-    out = io.BytesIO()
-    canvas.save(out, format="JPEG", quality=92)
-    return out.getvalue()
+    return canvas
+
+
+def image_to_jpeg_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def build_pdf_bytes(images: list[Image.Image]) -> bytes:
+    rgb_imgs = [im.convert("RGB") for im in images]
+    buf = io.BytesIO()
+    rgb_imgs[0].save(
+        buf,
+        format="PDF",
+        save_all=True,
+        append_images=rgb_imgs[1:],
+        resolution=150.0,
+    )
+    return buf.getvalue()
 
 
 @dp.message(CommandStart())
@@ -568,6 +679,15 @@ async def cmd_start(message: Message, state: FSMContext):
         "Создаю персональные детские сказки и комиксы по вашей анкете.\n\n"
         "Выберите формат ниже:\n\n"
         f"Продолжая пользоваться ботом, вы соглашаетесь с условиями оферты. {offer_line()}",
+        reply_markup=main_menu(),
+    )
+
+
+@dp.message(Command("reset"))
+async def cmd_reset(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Бот перезапущен ✨ Начинаем с чистого листа — выберите формат ниже:",
         reply_markup=main_menu(),
     )
 
@@ -590,7 +710,7 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
         "Мы создаём уникальные персональные сказки, аудиосказки и комиксы, "
         "в которых главным героем становится ваш ребёнок.\n\n"
         "⏳ Время ожидания: обычно сказка создаётся за 15–60 секунд, "
-        "а комикс — за 1–3 минуты. При высокой нагрузке генерация может занять чуть больше времени.\n\n"
+        "а полноценный комикс (обложка + 6–7 страниц) — за 3–5 минут.\n\n"
         "💬 Вопросы и поддержка: Александр @VarVar1911\n"
         f"📄 {offer_line()}",
         reply_markup=restart_kb(),
@@ -763,55 +883,107 @@ async def got_survey(message: Message, state: FSMContext):
 
     if key in ("gift", "motiv"):
         wait_msg = await message.answer(
-            "🎨 Создаю сценарий комикса (шаг 1 из 6)...\n"
-            "Прототип: обложка + 1 страница (4 кадра). Подождите 1–2 минуты."
+            f"🎨 Пишу сценарий полноценного комикса (обложка + {MIN_COMIC_PAGES}–{MAX_COMIC_PAGES} страниц)...\n"
+            "Это займёт примерно 3–5 минут. Пожалуйста, не закрывайте бота."
         )
         try:
             script = await generate_comic_script(message.text or "", mode=key)
             comic_title = script.get("title", "Твой мини-герой")
-            badge = script.get("badge", "СПЕЦВЫПУСК")
+            subtitle = script.get("subtitle", "Персональная история • Выпуск №1")
             hero_en = script.get(
                 "hero_description_en",
                 "a cheerful child wearing a solid blue hoodie, dark jeans, and white sneakers",
             )
+            secondary_chars = script.get("secondary_characters") or {}
             style_en = script.get(
                 "style_en",
                 "Modern children's comic book illustration, clean consistent black ink outlines, flat vibrant cel-shaded colors",
             )
-            prompt_prefix = (
-                f"STYLE: {style_en}. "
-                f"CHARACTER (keep identical appearance and exact same outfit): {hero_en}. "
-            )
             prompt_suffix = " NO text, NO letters, NO words, NO speech bubbles, NO captions."
 
-            await wait_msg.edit_text("🎨 Рисую обложку (шаг 2 из 6)...")
-            cover_prompt = f"{prompt_prefix}SCENE: {script.get('cover_prompt_en', '')}.{prompt_suffix}"
+            pages_data = (script.get("pages") or [])[:MAX_COMIC_PAGES]
+            while len(pages_data) < MIN_COMIC_PAGES:
+                pages_data.append({
+                    "panels": [
+                        {
+                            "characters_in_panel": ["hero"],
+                            "prompt_en": "happy adventure finale, smiling warmly",
+                            "dialogue_ru": "Ура! Всё получилось, и мы справились!",
+                        }
+                    ] * 4
+                })
+            total_pages = len(pages_data)
+
+            # 1. Обложка
+            await wait_msg.edit_text(f"🎨 Рисую обложку (0/{total_pages} страниц готово)...")
+            cover_chars = format_characters_block(
+                script.get("cover_characters", ["hero"]), hero_en, secondary_chars
+            )
+            cover_prompt = (
+                f"STYLE: {style_en}. "
+                f"CHARACTERS (keep exact same appearance and outfits): {cover_chars}. "
+                f"SCENE: {script.get('cover_prompt_en', '')}.{prompt_suffix}"
+            )
             cover_raw = await generate_image_bytes(cover_prompt)
+            cover_img = build_cover_image(cover_raw, comic_title, subtitle)
 
-            panels = script.get("panels", [])[:4]
-            while len(panels) < 4:
-                panels.append({"prompt_en": "happy adventure finale", "dialogue_ru": "Ура!"})
+            # 2. Страницы комикса
+            page_imgs: list[Image.Image] = []
+            for p_idx, page_obj in enumerate(pages_data, start=1):
+                await wait_msg.edit_text(
+                    f"🎨 Рисую страницу {p_idx} из {total_pages} (по 4 кадра на лист)..."
+                )
+                panels = (page_obj.get("panels") or [])[:4]
+                while len(panels) < 4:
+                    panels.append({
+                        "characters_in_panel": ["hero"],
+                        "prompt_en": "happy child smiling warmly",
+                        "dialogue_ru": "Ура! Мы справились!",
+                    })
 
-            panel_imgs = []
-            dialogues = []
-            for idx, panel in enumerate(panels):
-                await wait_msg.edit_text(f"🎨 Рисую кадр {idx + 1} из 4 (шаг {idx + 3} из 6)...")
-                p_prompt = f"{prompt_prefix}SCENE: {panel.get('prompt_en', '')}.{prompt_suffix}"
-                img_bytes = await generate_image_bytes(p_prompt)
-                panel_imgs.append(img_bytes)
-                dialogues.append(panel.get("dialogue_ru", ""))
+                panel_bytes_list: list[bytes] = []
+                dialogues: list[str] = []
+                for panel in panels:
+                    p_chars = format_characters_block(
+                        panel.get("characters_in_panel", ["hero"]), hero_en, secondary_chars
+                    )
+                    p_prompt = (
+                        f"STYLE: {style_en}. "
+                        f"CHARACTERS (keep exact same appearance and outfits): {p_chars}. "
+                        f"SCENE: {panel.get('prompt_en', '')}.{prompt_suffix}"
+                    )
+                    img_bytes = await generate_image_bytes(p_prompt)
+                    panel_bytes_list.append(img_bytes)
+                    dialogues.append(panel.get("dialogue_ru", ""))
 
-            cover_a4 = build_cover_a4(cover_raw, comic_title, badge)
-            page_a4 = build_page_a4(panel_imgs, dialogues, page_num=1)
+                page_img = build_page_image(panel_bytes_list, dialogues, page_num=p_idx)
+                page_imgs.append(page_img)
+
+            await wait_msg.edit_text("📚 Собираю альбом и PDF-журнал A4 для печати...")
+            all_images = [cover_img] + page_imgs
+            pdf_bytes = build_pdf_bytes(all_images)
+
+            media_group = []
+            for idx, im in enumerate(all_images):
+                jpg_bytes = image_to_jpeg_bytes(im)
+                filename = "cover.jpg" if idx == 0 else f"page_{idx}.jpg"
+                caption = (
+                    f"📕 {comic_title} (СПЕЦВЫПУСК)\n{subtitle}"
+                    if idx == 0
+                    else None
+                )
+                media_group.append(
+                    InputMediaPhoto(
+                        media=BufferedInputFile(jpg_bytes, filename=filename),
+                        caption=caption,
+                    )
+                )
 
             await wait_msg.delete()
-            await message.answer_photo(
-                photo=BufferedInputFile(cover_a4, filename="cover.jpg"),
-                caption=f"📕 Обложка: {comic_title} ({badge})",
-            )
-            await message.answer_photo(
-                photo=BufferedInputFile(page_a4, filename="page_1.jpg"),
-                caption="📄 Страница 1 (тестовый прототип)",
+            await message.answer_media_group(media=media_group)
+            await message.answer_document(
+                document=BufferedInputFile(pdf_bytes, filename="mini_hero_comic_A4.pdf"),
+                caption=f"📄 Ваш готовый комикс ({total_pages} стр. + обложка) в формате A4!",
                 reply_markup=main_menu(),
             )
         except Exception as e:
@@ -826,6 +998,10 @@ async def got_survey(message: Message, state: FSMContext):
 
 async def main():
     _find_font_path(bold=True)
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="reset", description="Перезапустить бота"),
+    ])
     await dp.start_polling(bot)
 
 
