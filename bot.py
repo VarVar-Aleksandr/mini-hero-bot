@@ -1,6 +1,10 @@
 import asyncio
+import base64
+import io
+import json
 import logging
 import os
+import textwrap
 import uuid
 
 import aiohttp
@@ -16,6 +20,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 logging.basicConfig(level=logging.INFO)
 
@@ -27,10 +32,12 @@ if not BOT_TOKEN:
 
 PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
 PROXYAPI_TTS_URL = "https://api.proxyapi.ru/v1/audio/speech"
+PROXYAPI_IMG_URL = "https://api.proxyapi.ru/openai/v1/images/generations"
 
 TEXT_MODEL = "gpt-4o"
 TTS_MODEL = "elevenlabs/eleven-v4-turbo"
-TTS_VOICE = "sarah"  # если выдаст ошибку голоса, проверь "george" или voice_id
+TTS_VOICE = "sarah"
+IMAGE_MODEL = "dall-e-3"
 
 # Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
 OFFER_URL = ""
@@ -41,27 +48,64 @@ dp = Dispatcher(storage=MemoryStorage())
 # Временное хранилище текстов аудиосказок для кнопки «Показать текст»
 AUDIO_TEXTS: dict[str, str] = {}
 
+FONT_CANDIDATES_BOLD = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+]
+FONT_CANDIDATES_REG = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size=size)
+    logging.warning("Не найден системный шрифт с кириллицей, использую стандартный.")
+    return ImageFont.load_default()
+
 
 class OrderState(StatesGroup):
     waiting_survey = State()
 
 
+STYLE_HINT = (
+    "Стилистика рисунка (по желанию — например:\n"
+    "  • классический яркий комикс;\n"
+    "  • 3D-мультфильм (как Pixar);\n"
+    "  • аниме / манга;\n"
+    "  • акварельная книжная иллюстрация;\n"
+    "  • ретро / стиль советского мультика)"
+)
+
 PRODUCTS = {
     "gift": {
         "title": "🎉 Комикс в подарок",
-        "point5": "Повод и пожелание (какой праздник и что хотите пожелать ребёнку)",
+        "extra_points": (
+            "5. Жанр (например: приключения, фантастика, космос, детектив, магия) и повод/пожелание\n"
+            f"6. {STYLE_HINT}"
+        ),
     },
     "motiv": {
         "title": "🦸 Комикс «Мотивация»",
-        "point5": "Задача и награда (какую привычку закрепляем и какая награда ждёт в финале)",
+        "extra_points": (
+            "5. Задача или страх (например: поход к врачу, уборка игрушек, "
+            "плохая учёба / лень делать уроки, боязнь темноты, ссоры с друзьями)\n"
+            "6. Финал на ваш выбор: конкретная награда в конце ИЛИ «без награды — просто счастливый конец и победа над страхом»\n"
+            f"7. {STYLE_HINT}"
+        ),
     },
     "story": {
         "title": "📖 Сказка (текст)",
-        "point5": "Любимая тема или сюжет сказки",
+        "extra_points": "5. Любимая тема или сюжет сказки",
     },
     "audio": {
         "title": "🎧 Сказка (аудио)",
-        "point5": "Любимая тема или сюжет сказки",
+        "extra_points": "5. Любимая тема или сюжет сказки",
     },
 }
 
@@ -211,6 +255,237 @@ async def generate_audio(text: str) -> bytes:
             return await resp.read()
 
 
+async def generate_comic_script(survey_text: str, mode: str) -> dict:
+    if not PROXYAPI_KEY:
+        raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
+
+    if mode == "gift":
+        mode_desc = (
+            "праздничный подарочный комикс. Строго учитывай указанный в анкете ЖАНР "
+            "(если он указан) и повод/пожелание."
+        )
+    else:
+        mode_desc = (
+            "мотивирующий комикс про то, как ребёнок героически и смело преодолевает "
+            "указанную в анкете ситуацию/страх (например, поход к врачу, уборку, плохую учёбу). "
+            "В ФИНАЛЕ строго следуй выбору родителя: если указана конкретная награда — "
+            "покажи её. Если родитель указал «без награды» или не хочет материального "
+            "поощрения — сделай просто тёплый счастливый финал (гордость за свою смелость, "
+            "радость, поддержка близких) БЕЗ подарков, покупок и сладостей."
+        )
+
+    system_prompt = (
+        f"Ты сценарист детских комиксов проекта «Твой мини-герой». Создай {mode_desc} "
+        "в формате СТРОГОГО JSON (обложка + 1 страница из 4 кадров).\n"
+        "Требования к полям JSON:\n"
+        "- title: короткое яркое название комикса на русском (до 4–5 слов, без кавычек).\n"
+        "- badge: короткая подпись на плашке обложки на русском (например, «СПЕЦВЫПУСК», «ПОДАРОК» или «ГЕРОЙ ДНЯ»).\n"
+        "- style_en: описание визуального стиля на английском языке на основе пожелания из анкеты. "
+        "Если стилистика в анкете НЕ указана, верни: "
+        "'Vibrant modern children's comic book illustration, clean bold outlines, warm colors, expressive characters'.\n"
+        "- hero_description_en: подробное описание внешности ребёнка на английском (пол, возраст, волосы, глаза, одежда) — оно будет повторяться в каждом кадре.\n"
+        "- cover_prompt_en: описание динамичной сцены для обложки на английском (без текста, букв и облачков).\n"
+        "- panels: массив ровно из 4 объектов (завязка → смелый шаг / действие → кульминация / преодоление → финал), у каждого:\n"
+        "    - prompt_en: описание сцены кадра на английском (без текста, букв и облачков).\n"
+        "    - dialogue_ru: короткая, живая реплика на русском языке (1 предложение, максимум 65 символов, без кавычек и без слова 'говорит').\n"
+        "Пиши чистым грамотным русским языком. Верни ТОЛЬКО валидный JSON."
+    )
+
+    payload = {
+        "model": TEXT_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Анкета ребёнка:\n{survey_text}"},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.65,
+        "max_tokens": 1200,
+    }
+
+    headers = {
+        "Authorization": f"Bearer {PROXYAPI_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(PROXYAPI_URL, headers=headers, json=payload) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                logging.error("ProxyAPI comic script error %s: %s", resp.status, data)
+                raise RuntimeError(f"Ошибка сценария ({resp.status})")
+            raw = data["choices"][0]["message"]["content"]
+            return json.loads(raw)
+
+
+async def generate_image_bytes(prompt: str) -> bytes:
+    if not PROXYAPI_KEY:
+        raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
+
+    payload = {
+        "model": IMAGE_MODEL,
+        "prompt": prompt,
+        "size": "1024x1024",
+        "quality": "standard",
+        "n": 1,
+        "response_format": "b64_json",
+    }
+
+    headers = {
+        "Authorization": f"Bearer {PROXYAPI_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(PROXYAPI_IMG_URL, headers=headers, json=payload) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                logging.error("ProxyAPI image error %s: %s", resp.status, data)
+                raise RuntimeError(f"Ошибка генерации картинки ({resp.status})")
+            item = data["data"][0]
+            if "b64_json" in item and item["b64_json"]:
+                return base64.b64decode(item["b64_json"])
+            if "url" in item and item["url"]:
+                async with session.get(item["url"]) as img_resp:
+                    return await img_resp.read()
+            raise RuntimeError("API не вернул изображение")
+
+
+def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
+    # A4 portrait (примерно 150 dpi)
+    W, H = 1240, 1754
+    canvas = Image.new("RGB", (W, H), (255, 249, 235))
+    draw = ImageDraw.Draw(canvas)
+
+    # Внешняя рамка страницы
+    draw.rectangle([28, 28, W - 28, H - 28], outline=(24, 24, 32), width=10)
+
+    # Вставка иллюстрации обложки
+    art = Image.open(io.BytesIO(cover_bytes)).convert("RGB")
+    art_box_x1, art_box_y1 = 68, 340
+    art_box_x2, art_box_y2 = W - 68, H - 150
+    art_w = art_box_x2 - art_box_x1
+    art_h = art_box_y2 - art_box_y1
+    art_fit = ImageOps.fit(art, (art_w, art_h), method=Image.Resampling.LANCZOS)
+    canvas.paste(art_fit, (art_box_x1, art_box_y1))
+    draw.rectangle([art_box_x1, art_box_y1, art_box_x2, art_box_y2], outline=(24, 24, 32), width=8)
+
+    # Верхняя плашка (СПЕЦВЫПУСК / ПОДАРОК / ГЕРОЙ ДНЯ)
+    badge_text = (badge or "СПЕЦВЫПУСК").upper()
+    badge_font = load_font(38, bold=True)
+    bb = draw.textbbox((0, 0), badge_text, font=badge_font)
+    bw = bb[2] - bb[0] + 64
+    bh = bb[3] - bb[1] + 28
+    bx1 = (W - bw) // 2
+    by1 = 68
+    draw.rounded_rectangle([bx1, by1, bx1 + bw, by1 + bh], radius=24, fill=(230, 57, 70), outline=(24, 24, 32), width=5)
+    draw.text((bx1 + 32, by1 + 12), badge_text, font=badge_font, fill=(255, 255, 255))
+
+    # Заголовок комикса
+    title_font = load_font(68, bold=True)
+    wrapped = textwrap.wrap(title.upper(), width=18)
+    title_y = 165
+    for line in wrapped[:2]:
+        tb = draw.textbbox((0, 0), line, font=title_font)
+        tw = tb[2] - tb[0]
+        tx = (W - tw) // 2
+        draw.text((tx, title_y), line, font=title_font, fill=(24, 24, 32))
+        title_y += (tb[3] - tb[1]) + 18
+
+    # Подвал обложки
+    footer_font = load_font(32, bold=True)
+    footer_text = "ТВОЙ МИНИ-ГЕРОЙ"
+    fb = draw.textbbox((0, 0), footer_text, font=footer_font)
+    fw = fb[2] - fb[0]
+    draw.text(((W - fw) // 2, H - 108), footer_text, font=footer_font, fill=(90, 90, 100))
+
+    out = io.BytesIO()
+    canvas.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+
+def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, text: str):
+    panel_w = x2 - x1
+    bubble_margin = 18
+    bubble_max_w = panel_w - bubble_margin * 2
+    font = load_font(28, bold=True)
+
+    lines = textwrap.wrap(text.strip(), width=26)
+    if not lines:
+        return
+
+    line_heights = []
+    max_line_w = 0
+    for line in lines:
+        bb = draw.textbbox((0, 0), line, font=font)
+        lw = bb[2] - bb[0]
+        lh = bb[3] - bb[1]
+        max_line_w = max(max_line_w, lw)
+        line_heights.append(lh)
+
+    pad_x, pad_y = 22, 14
+    bw = min(bubble_max_w, max_line_w + pad_x * 2)
+    bh = sum(line_heights) + (len(lines) - 1) * 8 + pad_y * 2
+
+    bx1 = x1 + (panel_w - bw) // 2
+    by1 = y1 + 18
+    bx2 = bx1 + bw
+    by2 = by1 + bh
+
+    # Белое облачко с чёрной рамкой
+    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=24, fill=(255, 255, 255), outline=(20, 20, 28), width=4)
+
+    ty = by1 + pad_y
+    for i, line in enumerate(lines):
+        bb = draw.textbbox((0, 0), line, font=font)
+        lw = bb[2] - bb[0]
+        tx = bx1 + (bw - lw) // 2
+        draw.text((tx, ty), line, font=font, fill=(20, 20, 28))
+        ty += line_heights[i] + 8
+
+
+def build_page_a4(panel_images: list[bytes], dialogues: list[str], page_num: int = 1) -> bytes:
+    W, H = 1240, 1754
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    margin_x = 56
+    margin_top = 64
+    margin_bottom = 96
+    gap = 34
+
+    cell_w = (W - margin_x * 2 - gap) // 2
+    cell_h = (H - margin_top - margin_bottom - gap) // 2
+
+    positions = [
+        (margin_x, margin_top),
+        (margin_x + cell_w + gap, margin_top),
+        (margin_x, margin_top + cell_h + gap),
+        (margin_x + cell_w + gap, margin_top + cell_h + gap),
+    ]
+
+    for i, (px, py) in enumerate(positions):
+        art = Image.open(io.BytesIO(panel_images[i])).convert("RGB")
+        art_fit = ImageOps.fit(art, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
+        canvas.paste(art_fit, (px, py))
+        draw.rectangle([px, py, px + cell_w, py + cell_h], outline=(20, 20, 28), width=7)
+
+        if i < len(dialogues) and dialogues[i]:
+            draw_speech_bubble(draw, px, py, px + cell_w, py + cell_h, dialogues[i])
+
+    # Номер страницы внизу
+    page_font = load_font(30, bold=True)
+    p_text = f"— {page_num} —"
+    pb = draw.textbbox((0, 0), p_text, font=page_font)
+    pw = pb[2] - pb[0]
+    draw.text(((W - pw) // 2, H - 64), p_text, font=page_font, fill=(90, 90, 100))
+
+    out = io.BytesIO()
+    canvas.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -241,7 +516,7 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
         "Мы создаём уникальные персональные сказки, аудиосказки и комиксы, "
         "в которых главным героем становится ваш ребёнок.\n\n"
         "⏳ Время ожидания: обычно сказка создаётся за 15–60 секунд, "
-        "но при высокой нагрузке генерация текста и особенно озвучки может занять чуть больше времени.\n\n"
+        "а комикс — за 1–3 минуты. При высокой нагрузке генерация может занять чуть больше времени.\n\n"
         "💬 Вопросы и поддержка: Александр @VarVar1911\n"
         f"📄 {offer_line()}",
         reply_markup=restart_kb(),
@@ -307,7 +582,7 @@ async def pick_product(callback: CallbackQuery, state: FSMContext):
         "2. Внешность (волосы, глаза, причёска, одежда)\n"
         "3. Характер и увлечения\n"
         "4. Любимая игрушка или животное\n"
-        f"5. {product['point5']}\n\n"
+        f"{product['extra_points']}\n\n"
         "Скопируйте список и отправьте ответы сюда.",
         reply_markup=restart_kb(),
     )
@@ -333,7 +608,6 @@ async def show_audio_text(callback: CallbackQuery):
 async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("product_key")
-    title = data.get("product_title", "Заказ")
     story_count = data.get("story_count", 1)
     await state.clear()
 
@@ -413,12 +687,63 @@ async def got_survey(message: Message, state: FSMContext):
             )
         return
 
-    await message.answer(
-        f"✅ Анкета для «{title}» принята!\n\n"
-        "Этот формат подключим следующим шагом — пока можно протестировать "
-        "разделы «Сказка (текст)» и «Сказка (аудио)».",
-        reply_markup=main_menu(),
-    )
+    if key in ("gift", "motiv"):
+        wait_msg = await message.answer(
+            "🎨 Создаю сценарий комикса (шаг 1 из 6)...\n"
+            "Прототип: обложка + 1 страница (4 кадра). Подождите 1–2 минуты."
+        )
+        try:
+            script = await generate_comic_script(message.text or "", mode=key)
+            comic_title = script.get("title", "Твой мини-герой")
+            badge = script.get("badge", "СПЕЦВЫПУСК")
+            hero_en = script.get("hero_description_en", "a cheerful child")
+            style_en = script.get(
+                "style_en",
+                "Vibrant modern children's comic book illustration, clean bold outlines, warm colors, expressive characters",
+            )
+            style_suffix = (
+                f"{style_en}, consistent character design. "
+                "NO text, NO letters, NO words, NO speech bubbles, NO captions."
+            )
+
+            await wait_msg.edit_text("🎨 Рисую обложку (шаг 2 из 6)...")
+            cover_prompt = f"{script.get('cover_prompt_en', '')}. Main character: {hero_en}. {style_suffix}"
+            cover_raw = await generate_image_bytes(cover_prompt)
+
+            panels = script.get("panels", [])[:4]
+            while len(panels) < 4:
+                panels.append({"prompt_en": "happy adventure finale", "dialogue_ru": "Ура!"})
+
+            panel_imgs = []
+            dialogues = []
+            for idx, panel in enumerate(panels):
+                await wait_msg.edit_text(f"🎨 Рисую кадр {idx + 1} из 4 (шаг {idx + 3} из 6)...")
+                p_prompt = f"{panel.get('prompt_en', '')}. Main character: {hero_en}. {style_suffix}"
+                img_bytes = await generate_image_bytes(p_prompt)
+                panel_imgs.append(img_bytes)
+                dialogues.append(panel.get("dialogue_ru", ""))
+
+            cover_a4 = build_cover_a4(cover_raw, comic_title, badge)
+            page_a4 = build_page_a4(panel_imgs, dialogues, page_num=1)
+
+            await wait_msg.delete()
+            await message.answer_photo(
+                photo=BufferedInputFile(cover_a4, filename="cover.jpg"),
+                caption=f"📕 Обложка: {comic_title} ({badge})",
+            )
+            await message.answer_photo(
+                photo=BufferedInputFile(page_a4, filename="page_1.jpg"),
+                caption="📄 Страница 1 (тестовый прототип)",
+                reply_markup=main_menu(),
+            )
+        except Exception as e:
+            logging.exception("Comic generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать комикс ({e}).\n"
+                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
+                reply_markup=restart_kb(),
+            )
+        return
 
 
 async def main():
