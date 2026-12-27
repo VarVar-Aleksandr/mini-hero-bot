@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import textwrap
-import urllib.request
 import uuid
 
 import aiohttp
@@ -49,58 +48,90 @@ dp = Dispatcher(storage=MemoryStorage())
 # Временное хранилище текстов аудиосказок для кнопки «Показать текст»
 AUDIO_TEXTS: dict[str, str] = {}
 
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-FONT_BOLD_PATH = os.path.join(FONT_DIR, "Roboto-Bold.ttf")
-FONT_BOLD_URLS = [
-    "https://github.com/google/fonts/raw/main/apache/roboto/static/Roboto-Bold.ttf",
-    "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
-]
-
-FONT_CANDIDATES_BOLD = [
-    FONT_BOLD_PATH,
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-]
-FONT_CANDIDATES_REG = [
-    FONT_BOLD_PATH,
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-]
+_FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+_RESOLVED_FONT_BOLD: str | None = None
+_RESOLVED_FONT_REG: str | None = None
 
 
-def ensure_cyrillic_font():
-    if os.path.exists(FONT_BOLD_PATH) and os.path.getsize(FONT_BOLD_PATH) > 10000:
-        return
-    os.makedirs(FONT_DIR, exist_ok=True)
-    for url in FONT_BOLD_URLS:
-        try:
-            logging.info("Скачиваю шрифт с кириллицей: %s", url)
-            urllib.request.urlretrieve(url, FONT_BOLD_PATH)
-            if os.path.getsize(FONT_BOLD_PATH) > 10000:
-                logging.info("Шрифт успешно скачан: %s", FONT_BOLD_PATH)
-                return
-        except Exception as e:
-            logging.warning("Не удалось скачать шрифт с %s: %s", url, e)
+def _find_font_path(bold: bool = True) -> str | None:
+    global _RESOLVED_FONT_BOLD, _RESOLVED_FONT_REG
+    cached = _RESOLVED_FONT_BOLD if bold else _RESOLVED_FONT_REG
+    if cached and os.path.exists(cached):
+        return cached
+
+    candidates = []
+
+    # 1. Ищем встроенный шрифт с кириллицей внутри matplotlib (100% без интернета)
+    try:
+        import matplotlib
+
+        mpl_ttf_dir = os.path.join(os.path.dirname(matplotlib.__file__), "mpl-data", "fonts", "ttf")
+        if bold:
+            candidates.append(os.path.join(mpl_ttf_dir, "DejaVuSans-Bold.ttf"))
+        candidates.append(os.path.join(mpl_ttf_dir, "DejaVuSans.ttf"))
+    except Exception:
+        pass
+
+    # 2. Стандартные системные пути Linux
+    if bold:
+        candidates.extend([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        ])
+    else:
+        candidates.extend([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ])
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            if bold:
+                _RESOLVED_FONT_BOLD = path
+            else:
+                _RESOLVED_FONT_REG = path
+            logging.info("Использую шрифт с кириллицей: %s", path)
+            return path
+
+    # 3. Если пути нестандартные — пробуем найти любой DejaVuSans в системе
+    for root_dir in ("/usr/share/fonts", "/usr/local/share/fonts"):
+        if not os.path.isdir(root_dir):
+            continue
+        for dirpath, _, filenames in os.walk(root_dir):
+            for name in filenames:
+                low = name.lower()
+                if bold and "dejavusans-bold" in low and low.endswith(".ttf"):
+                    found = os.path.join(dirpath, name)
+                    _RESOLVED_FONT_BOLD = found
+                    return found
+                if not bold and "dejavusans.ttf" == low:
+                    found = os.path.join(dirpath, name)
+                    _RESOLVED_FONT_REG = found
+                    return found
+
+    return None
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception as e:
-                logging.warning("Не удалось открыть шрифт %s: %s", path, e)
-    ensure_cyrillic_font()
-    if os.path.exists(FONT_BOLD_PATH):
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+
+    path = _find_font_path(bold=bold)
+    if path:
         try:
-            return ImageFont.truetype(FONT_BOLD_PATH, size=size)
+            font = ImageFont.truetype(path, size=size)
+            _FONT_CACHE[key] = font
+            return font
         except Exception as e:
-            logging.warning("Не удалось открыть скачанный шрифт: %s", e)
+            logging.warning("Не удалось открыть шрифт %s: %s", path, e)
+
     logging.warning("Не найден системный шрифт с кириллицей, использую стандартный.")
-    return ImageFont.load_default()
+    font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
 
 
 class OrderState(StatesGroup):
@@ -404,15 +435,12 @@ async def generate_image_bytes(prompt: str) -> bytes:
 
 
 def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
-    # A4 portrait (примерно 150 dpi)
     W, H = 1240, 1754
     canvas = Image.new("RGB", (W, H), (255, 249, 235))
     draw = ImageDraw.Draw(canvas)
 
-    # Внешняя рамка страницы
     draw.rectangle([28, 28, W - 28, H - 28], outline=(24, 24, 32), width=10)
 
-    # Вставка иллюстрации обложки
     art = Image.open(io.BytesIO(cover_bytes)).convert("RGB")
     art_box_x1, art_box_y1 = 68, 340
     art_box_x2, art_box_y2 = W - 68, H - 150
@@ -422,7 +450,6 @@ def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
     canvas.paste(art_fit, (art_box_x1, art_box_y1))
     draw.rectangle([art_box_x1, art_box_y1, art_box_x2, art_box_y2], outline=(24, 24, 32), width=8)
 
-    # Верхняя плашка (СПЕЦВЫПУСК / ПОДАРОК / ГЕРОЙ ДНЯ)
     badge_text = (badge or "СПЕЦВЫПУСК").upper()
     badge_font = load_font(38, bold=True)
     bb = draw.textbbox((0, 0), badge_text, font=badge_font)
@@ -433,7 +460,6 @@ def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
     draw.rounded_rectangle([bx1, by1, bx1 + bw, by1 + bh], radius=24, fill=(230, 57, 70), outline=(24, 24, 32), width=5)
     draw.text((bx1 + 32, by1 + 12), badge_text, font=badge_font, fill=(255, 255, 255))
 
-    # Заголовок комикса
     title_font = load_font(64, bold=True)
     wrapped = textwrap.wrap(title.upper(), width=18)
     title_y = 165
@@ -444,7 +470,6 @@ def build_cover_a4(cover_bytes: bytes, title: str, badge: str) -> bytes:
         draw.text((tx, title_y), line, font=title_font, fill=(24, 24, 32))
         title_y += (tb[3] - tb[1]) + 18
 
-    # Подвал обложки
     footer_font = load_font(32, bold=True)
     footer_text = "ТВОЙ МИНИ-ГЕРОЙ"
     fb = draw.textbbox((0, 0), footer_text, font=footer_font)
@@ -484,7 +509,6 @@ def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
     bx2 = bx1 + bw
     by2 = by1 + bh
 
-    # Белое облачко с чёрной рамкой
     draw.rounded_rectangle([bx1, by1, bx2, by2], radius=24, fill=(255, 255, 255), outline=(20, 20, 28), width=4)
 
     ty = by1 + pad_y
@@ -525,7 +549,6 @@ def build_page_a4(panel_images: list[bytes], dialogues: list[str], page_num: int
         if i < len(dialogues) and dialogues[i]:
             draw_speech_bubble(draw, px, py, px + cell_w, py + cell_h, dialogues[i])
 
-    # Номер страницы внизу
     page_font = load_font(30, bold=True)
     p_text = f"— {page_num} —"
     pb = draw.textbbox((0, 0), p_text, font=page_font)
@@ -747,7 +770,10 @@ async def got_survey(message: Message, state: FSMContext):
             script = await generate_comic_script(message.text or "", mode=key)
             comic_title = script.get("title", "Твой мини-герой")
             badge = script.get("badge", "СПЕЦВЫПУСК")
-            hero_en = script.get("hero_description_en", "a cheerful child wearing a solid blue hoodie, dark jeans, and white sneakers")
+            hero_en = script.get(
+                "hero_description_en",
+                "a cheerful child wearing a solid blue hoodie, dark jeans, and white sneakers",
+            )
             style_en = script.get(
                 "style_en",
                 "Modern children's comic book illustration, clean consistent black ink outlines, flat vibrant cel-shaded colors",
@@ -799,7 +825,7 @@ async def got_survey(message: Message, state: FSMContext):
 
 
 async def main():
-    ensure_cyrillic_font()
+    _find_font_path(bold=True)
     await dp.start_polling(bot)
 
 
