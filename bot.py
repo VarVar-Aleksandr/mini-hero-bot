@@ -105,6 +105,8 @@ async def generate_story(survey_text: str, story_index: int = 0, used_titles: li
         "- Придумай необычную завязку (волшебный предмет, тайный портал в обычном месте, смешное недоразумение, загадку или приключение с характером).\n"
         "- Вплетай детали из анкеты (внешность, характер, увлечения, любимого героя/животное) естественно в действие и диалоги, а не списком в начале.\n"
         "- Добавь живые диалоги, лёгкий юмор, неожиданный поворот и тёплую, ненавязчивую концовку.\n"
+        "- Пиши на безупречном, естественном русском языке без опечаток, склеенных слов и странных оборотов.\n"
+        "- Первую строку (название) пиши обычным текстом, без звёздочек ** и кавычек.\n"
         "- Объём: 500–600 слов (примерно 3200–3700 символов), строго без markdown-звёздочек."
         f"{avoid_block}"
     )
@@ -115,7 +117,7 @@ async def generate_story(survey_text: str, story_index: int = 0, used_titles: li
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Анкета ребёнка:\n{survey_text}"},
         ],
-        "temperature": 0.9,
+        "temperature": 0.65,
         "max_tokens": 1800,
     }
 
@@ -131,7 +133,8 @@ async def generate_story(survey_text: str, story_index: int = 0, used_titles: li
             if resp.status != 200:
                 logging.error("ProxyAPI error %s: %s", resp.status, data)
                 raise RuntimeError(f"Ошибка API ({resp.status})")
-            return data["choices"][0]["message"]["content"].strip()
+            text = data["choices"][0]["message"]["content"].strip()
+            return text.replace("**", "")
 
 
 @dp.message(CommandStart())
