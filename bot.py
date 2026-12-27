@@ -32,12 +32,12 @@ if not BOT_TOKEN:
 
 PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
 PROXYAPI_TTS_URL = "https://api.proxyapi.ru/v1/audio/speech"
-PROXYAPI_IMG_URL = "https://api.proxyapi.ru/openai/v1/images/generations"
+PROXYAPI_IMG_URL = "https://api.proxyapi.ru/v1/images/generations"
 
 TEXT_MODEL = "gpt-4o"
 TTS_MODEL = "elevenlabs/eleven-v4-turbo"
 TTS_VOICE = "sarah"
-IMAGE_MODEL = "gpt-image-1"
+IMAGE_MODEL = "recraft/recraft-v4.1-flash-v2"
 
 # Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
 OFFER_URL = ""
@@ -328,9 +328,6 @@ async def generate_image_bytes(prompt: str) -> bytes:
     payload = {
         "model": IMAGE_MODEL,
         "prompt": prompt,
-        "size": "1024x1024",
-        "quality": "low",
-        "n": 1,
     }
 
     headers = {
