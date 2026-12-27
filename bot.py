@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import uuid
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -28,12 +29,18 @@ PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
 PROXYAPI_TTS_URL = "https://api.proxyapi.ru/openai/v1/audio/speech"
 
 TEXT_MODEL = "gpt-4o"
-TTS_MODEL = "tts-1"
-TTS_VOICE = "shimmer"  # мягкий, спокойный женский голос
-TTS_SPEED = 0.9        # чуть медленнее, для убаюкивающего эффекта
+TTS_MODEL = "tts-1-hd"  # более естественные и плавные интонации
+TTS_VOICE = "nova"      # более тёплый и живой женский голос
+TTS_SPEED = 0.8         # неторопливый темп для сказки на ночь
+
+# Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
+OFFER_URL = ""
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+# Временное хранилище текстов аудиосказок для кнопки «Показать текст»
+AUDIO_TEXTS: dict[str, str] = {}
 
 
 class OrderState(StatesGroup):
@@ -66,6 +73,12 @@ STORY_MODES = [
 ]
 
 
+def offer_line() -> str:
+    if OFFER_URL:
+        return f"Публичная оферта: {OFFER_URL}"
+    return "Публичная оферта: будет добавлена перед запуском оплат."
+
+
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -74,6 +87,24 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📖 Сказка (текст)", callback_data="pick:story")],
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
+            [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
+        ]
+    )
+
+
+def restart_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
+        ]
+    )
+
+
+def audio_result_kb(story_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📄 Показать текст сказки", callback_data=f"show_text:{story_id}")],
+            [InlineKeyboardButton(text="🔄 В главное меню", callback_data="back_main")],
         ]
     )
 
@@ -83,7 +114,7 @@ def story_tariff_menu() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="📖 Пробная сказка — 149 ₽", callback_data="story_mode:1")],
             [InlineKeyboardButton(text="📚 Сборник из 3 сказок — 299 ₽", callback_data="story_mode:3")],
-            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
+            [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
         ]
     )
 
@@ -160,7 +191,6 @@ async def generate_audio(text: str) -> bytes:
     if not PROXYAPI_KEY:
         raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
 
-    # Лимит одного запроса к TTS — 4096 символов
     safe_text = text[:4000]
 
     payload = {
@@ -191,8 +221,9 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "Привет! Я — «Твой мини-герой» ✨\n"
-        "Создаю персональные детские сказки и комиксы.\n\n"
-        "Выберите формат ниже:",
+        "Создаю персональные детские сказки и комиксы по вашей анкете.\n\n"
+        "Выберите формат ниже:\n\n"
+        f"Продолжая пользоваться ботом, вы соглашаетесь с условиями оферты. {offer_line()}",
         reply_markup=main_menu(),
     )
 
@@ -201,8 +232,24 @@ async def cmd_start(message: Message, state: FSMContext):
 async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
-        "Выберите формат ниже:",
+        "Начинаем сначала ✨ Выберите формат ниже:",
         reply_markup=main_menu(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "pick:info")
+async def pick_info(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer(
+        "ℹ️ О проекте «Твой мини-герой»\n\n"
+        "Мы создаём уникальные персональные сказки, аудиосказки и комиксы, "
+        "в которых главным героем становится ваш ребёнок.\n\n"
+        "⏳ Время ожидания: обычно сказка создаётся за 15–60 секунд, "
+        "но при высокой нагрузке генерация текста и особенно озвучки может занять чуть больше времени.\n\n"
+        "💬 Вопросы и поддержка: Александр @VarVar1911\n"
+        f"📄 {offer_line()}",
+        reply_markup=restart_kb(),
     )
     await callback.answer()
 
@@ -212,7 +259,8 @@ async def pick_club(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
         "🎟 Абонементы — это пакеты историй и комиксов без автосписаний.\n"
-        "Для оформления напишите Александру @VarVar1911."
+        "Для оформления напишите Александру @VarVar1911.",
+        reply_markup=restart_kb(),
     )
     await callback.answer()
 
@@ -244,7 +292,8 @@ async def pick_story_mode(callback: CallbackQuery, state: FSMContext):
         "3. Характер и увлечения\n"
         "4. Любимая игрушка или животное\n"
         "5. Любимая тема или сюжет сказки\n\n"
-        "Скопируйте список и отправьте ответы сюда."
+        "Скопируйте список и отправьте ответы сюда.",
+        reply_markup=restart_kb(),
     )
     await callback.answer()
 
@@ -264,8 +313,24 @@ async def pick_product(callback: CallbackQuery, state: FSMContext):
         "3. Характер и увлечения\n"
         "4. Любимая игрушка или животное\n"
         f"5. {product['point5']}\n\n"
-        "Скопируйте список и отправьте ответы сюда."
+        "Скопируйте список и отправьте ответы сюда.",
+        reply_markup=restart_kb(),
     )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("show_text:"))
+async def show_audio_text(callback: CallbackQuery):
+    story_id = callback.data.split(":", 1)[1]
+    story = AUDIO_TEXTS.get(story_id)
+    if not story:
+        await callback.answer(
+            "Текст больше не хранится в памяти (бот перезапускался).",
+            show_alert=True,
+        )
+        return
+
+    await callback.message.answer(story, reply_markup=main_menu())
     await callback.answer()
 
 
@@ -279,15 +344,24 @@ async def got_survey(message: Message, state: FSMContext):
 
     if key == "story":
         if story_count == 1:
-            wait_msg = await message.answer("✨ Пишу персональную сказку, подождите 10–15 секунд...")
+            wait_msg = await message.answer(
+                "✨ Пишу персональную сказку...\n"
+                "В зависимости от нагрузки это может занять до 1 минуты."
+            )
         else:
-            wait_msg = await message.answer("✨ Пишу сборник из 3 разных сказок (1 из 3)...")
+            wait_msg = await message.answer(
+                "✨ Пишу сборник из 3 разных сказок (1 из 3)...\n"
+                "В зависимости от нагрузки это может занять 1–2 минуты."
+            )
 
         try:
             used_titles = []
             for i in range(story_count):
                 if story_count > 1 and i > 0:
-                    await wait_msg.edit_text(f"✨ Пишу сборник из 3 разных сказок ({i + 1} из 3)...")
+                    await wait_msg.edit_text(
+                        f"✨ Пишу сборник из 3 разных сказок ({i + 1} из 3)...\n"
+                        "Пожалуйста, подождите немного."
+                    )
 
                 story = await generate_story(message.text or "", story_index=i, used_titles=used_titles)
                 first_line = story.splitlines()[0].strip() if story else ""
@@ -303,19 +377,29 @@ async def got_survey(message: Message, state: FSMContext):
             logging.exception("Story generation failed")
             await wait_msg.edit_text(
                 f"Не удалось создать сказку ({e}).\n"
-                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY."
+                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
+                reply_markup=restart_kb(),
             )
         return
 
     if key == "audio":
-        wait_msg = await message.answer("✨ Пишу уютную сказку перед сном (шаг 1 из 2)...")
+        wait_msg = await message.answer(
+            "✨ Пишу уютную сказку перед сном (шаг 1 из 2)...\n"
+            "В зависимости от нагрузки это может занять до 1–2 минут."
+        )
         try:
             story = await generate_story(message.text or "", for_audio=True)
             first_line = story.splitlines()[0].strip() if story else "Персональная сказка"
 
-            await wait_msg.edit_text("🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...")
+            await wait_msg.edit_text(
+                "🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...\n"
+                "Пожалуйста, подождите немного."
+            )
             audio_bytes = await generate_audio(story)
             audio_file = BufferedInputFile(audio_bytes, filename="mini_hero_story.mp3")
+
+            story_id = uuid.uuid4().hex[:8]
+            AUDIO_TEXTS[story_id] = story
 
             await wait_msg.delete()
             await message.answer_audio(
@@ -323,13 +407,14 @@ async def got_survey(message: Message, state: FSMContext):
                 title=first_line,
                 performer="Твой мини-герой",
                 caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
+                reply_markup=audio_result_kb(story_id),
             )
-            await message.answer(story, reply_markup=main_menu())
         except Exception as e:
             logging.exception("Audio story generation failed")
             await wait_msg.edit_text(
                 f"Не удалось создать аудиосказку ({e}).\n"
-                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY."
+                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
+                reply_markup=restart_kb(),
             )
         return
 
