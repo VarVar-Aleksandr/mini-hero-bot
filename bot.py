@@ -285,6 +285,9 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         "'Vibrant modern children's comic book illustration, clean bold outlines, warm colors, expressive characters'.\n"
         "- hero_description_en: подробное описание внешности ребёнка на английском (пол, возраст, волосы, глаза, одежда) — оно будет повторяться в каждом кадре.\n"
         "- cover_prompt_en: описание динамичной сцены для обложки на английском (без текста, букв и облачков).\n"
+        "- В hero_description_en, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
+        "реальные торговые марки и имена героев Marvel/DC/Disney (Iron Man, Spider-Man и т. п.). "
+        "Заменяй их на похожее описание без названий (например, 'friendly superhero in red and gold armor').\n"
         "- panels: массив ровно из 4 объектов (завязка → смелый шаг / действие → кульминация / преодоление → финал), у каждого:\n"
         "    - prompt_en: описание сцены кадра на английском (без текста, букв и облачков).\n"
         "    - dialogue_ru: короткая, живая реплика на русском языке (1 предложение, максимум 65 символов, без кавычек и без слова 'говорит').\n"
@@ -339,10 +342,21 @@ async def generate_image_bytes(prompt: str) -> bytes:
     timeout = aiohttp.ClientTimeout(total=120)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(PROXYAPI_IMG_URL, headers=headers, json=payload) as resp:
-            data = await resp.json()
+            raw_text = await resp.text()
+            try:
+                data = json.loads(raw_text)
+            except Exception:
+                data = {}
+
             if resp.status != 200:
-                logging.error("ProxyAPI image error %s: %s", resp.status, data)
-                raise RuntimeError(f"Ошибка генерации картинки ({resp.status})")
+                logging.error("ProxyAPI image error %s: %s", resp.status, raw_text)
+                err_msg = (
+                    data.get("error", {}).get("message")
+                    if isinstance(data, dict)
+                    else None
+                ) or raw_text
+                raise RuntimeError(f"Ошибка картинки ({resp.status}): {err_msg[:300]}")
+
             item = data["data"][0]
             if "b64_json" in item and item["b64_json"]:
                 return base64.b64decode(item["b64_json"])
