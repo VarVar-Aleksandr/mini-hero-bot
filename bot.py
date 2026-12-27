@@ -24,7 +24,7 @@ if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
 
 PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
-TEXT_MODEL = "gpt-4o-mini"
+TEXT_MODEL = "gpt-4o"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -53,6 +53,12 @@ PRODUCTS = {
     },
 }
 
+STORY_MODES = [
+    "весёлое приключение с волшебным предметом или смешным недоразумением",
+    "захватывающий квест с тайной, загадкой и неожиданным поворотом",
+    "тёплая, уютная, чуть мечтательная сказка для чтения перед сном",
+]
+
 
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -66,17 +72,41 @@ def main_menu() -> InlineKeyboardMarkup:
     )
 
 
-async def generate_story(survey_text: str) -> str:
+def story_tariff_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📖 Пробная сказка — 149 ₽", callback_data="story_mode:1")],
+            [InlineKeyboardButton(text="📚 Сборник из 3 сказок — 299 ₽", callback_data="story_mode:3")],
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
+        ]
+    )
+
+
+async def generate_story(survey_text: str, story_index: int = 0, used_titles: list[str] | None = None) -> str:
     if not PROXYAPI_KEY:
         raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
 
+    mood = STORY_MODES[story_index % len(STORY_MODES)]
+    avoid_block = ""
+    if used_titles:
+        avoid_block = (
+            f"\n- Не повторяй сюжеты и названия предыдущих сказок из сборника: "
+            f"{', '.join(used_titles)}."
+        )
+
     system_prompt = (
-        "Ты добрый детский сказочник проекта «Твой мини-герой». "
-        "Пиши тёплые, увлекательные, светлые персональные сказки на русском языке "
-        "на основе анкеты ребёнка. Обязательно аккуратно вплети имя, внешность, "
-        "характер, любимую игрушку или животное и пожелания из анкеты. "
-        "Сделай короткий заголовок, живой сюжет с доброй моралью и уютную концовку. "
-        "Объём: 350–500 слов, без markdown-звёздочек и лишних пояснений."
+        "Ты талантливый современный детский писатель проекта «Твой мини-герой». "
+        "Напиши яркую, оригинальную, живую персональную сказку на русском языке "
+        "по анкете ребёнка.\n"
+        f"Настроение этой сказки: {mood}.\n"
+        "Правила:\n"
+        "- НЕ используй слово «Заголовок:» — сразу начни с красивого названия в первой строке.\n"
+        "- Запрещены банальные сюжеты (поиски потерявшихся котят/щенков в парке, обычная прогулка, мораль в лоб в последнем абзаце).\n"
+        "- Придумай необычную завязку (волшебный предмет, тайный портал в обычном месте, смешное недоразумение, загадку или приключение с характером).\n"
+        "- Вплетай детали из анкеты (внешность, характер, увлечения, любимого героя/животное) естественно в действие и диалоги, а не списком в начале.\n"
+        "- Добавь живые диалоги, лёгкий юмор, неожиданный поворот и тёплую, ненавязчивую концовку.\n"
+        "- Объём: 500–600 слов (примерно 3200–3700 символов), строго без markdown-звёздочек."
+        f"{avoid_block}"
     )
 
     payload = {
@@ -85,8 +115,8 @@ async def generate_story(survey_text: str) -> str:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Анкета ребёнка:\n{survey_text}"},
         ],
-        "temperature": 0.8,
-        "max_tokens": 1200,
+        "temperature": 0.9,
+        "max_tokens": 1800,
     }
 
     headers = {
@@ -94,7 +124,7 @@ async def generate_story(survey_text: str) -> str:
         "Content-Type": "application/json",
     }
 
-    timeout = aiohttp.ClientTimeout(total=60)
+    timeout = aiohttp.ClientTimeout(total=90)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(PROXYAPI_URL, headers=headers, json=payload) as resp:
             data = await resp.json()
@@ -115,6 +145,16 @@ async def cmd_start(message: Message, state: FSMContext):
     )
 
 
+@dp.callback_query(F.data == "back_main")
+async def back_main(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer(
+        "Выберите формат ниже:",
+        reply_markup=main_menu(),
+    )
+    await callback.answer()
+
+
 @dp.callback_query(F.data == "pick:club")
 async def pick_club(callback: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -125,11 +165,43 @@ async def pick_club(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "pick:story")
+async def pick_story_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer(
+        "📖 Выберите формат текстовой сказки:\n\n"
+        "• Пробная сказка — 149 ₽ (1 большая персональная история)\n"
+        "• Сборник из 3 сказок — 299 ₽ (3 разные истории по одной анкете)",
+        reply_markup=story_tariff_menu(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("story_mode:"))
+async def pick_story_mode(callback: CallbackQuery, state: FSMContext):
+    count = int(callback.data.split(":")[1])
+    title = "📖 Пробная сказка (149 ₽)" if count == 1 else "📚 Сборник из 3 сказок (299 ₽)"
+    await state.update_data(product_key="story", product_title=title, story_count=count)
+    await state.set_state(OrderState.waiting_survey)
+
+    await callback.message.answer(
+        f"Отличный выбор: {title}!\n"
+        "Заполните анкету одним сообщением (фото не нужно):\n\n"
+        "1. Имя, возраст и пол ребёнка\n"
+        "2. Внешность (волосы, глаза, причёска, одежда)\n"
+        "3. Характер и увлечения\n"
+        "4. Любимая игрушка или животное\n"
+        "5. Любимая тема или сюжет сказки\n\n"
+        "Скопируйте список и отправьте ответы сюда."
+    )
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("pick:"))
 async def pick_product(callback: CallbackQuery, state: FSMContext):
     key = callback.data.split(":")[1]
     product = PRODUCTS[key]
-    await state.update_data(product_key=key, product_title=product["title"])
+    await state.update_data(product_key=key, product_title=product["title"], story_count=0)
     await state.set_state(OrderState.waiting_survey)
 
     await callback.message.answer(
@@ -150,14 +222,31 @@ async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("product_key")
     title = data.get("product_title", "Заказ")
+    story_count = data.get("story_count", 1)
     await state.clear()
 
     if key == "story":
-        wait_msg = await message.answer("✨ Пишу персональную сказку, подождите 5–10 секунд...")
+        if story_count == 1:
+            wait_msg = await message.answer("✨ Пишу персональную сказку, подождите 10–15 секунд...")
+        else:
+            wait_msg = await message.answer("✨ Пишу сборник из 3 разных сказок (1 из 3)...")
+
         try:
-            story = await generate_story(message.text or "")
+            used_titles = []
+            for i in range(story_count):
+                if story_count > 1 and i > 0:
+                    await wait_msg.edit_text(f"✨ Пишу сборник из 3 разных сказок ({i + 1} из 3)...")
+
+                story = await generate_story(message.text or "", story_index=i, used_titles=used_titles)
+                first_line = story.splitlines()[0].strip() if story else ""
+                if first_line:
+                    used_titles.append(first_line)
+
+                prefix = f"📖 Сказка {i + 1} из {story_count}\n\n" if story_count > 1 else ""
+                markup = main_menu() if i == story_count - 1 else None
+                await message.answer(prefix + story, reply_markup=markup)
+
             await wait_msg.delete()
-            await message.answer(story, reply_markup=main_menu())
         except Exception as e:
             logging.exception("Story generation failed")
             await wait_msg.edit_text(
