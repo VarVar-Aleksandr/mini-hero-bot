@@ -26,12 +26,11 @@ if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
 
 PROXYAPI_URL = "https://api.proxyapi.ru/openai/v1/chat/completions"
-PROXYAPI_TTS_URL = "https://api.proxyapi.ru/openai/v1/audio/speech"
+PROXYAPI_TTS_URL = "https://api.proxyapi.ru/v1/audio/speech"
 
 TEXT_MODEL = "gpt-4o"
-TTS_MODEL = "tts-1-hd"  # более естественные и плавные интонации
-TTS_VOICE = "nova"      # более тёплый и живой женский голос
-TTS_SPEED = 0.8         # неторопливый темп для сказки на ночь
+TTS_MODEL = "elevenlabs/eleven-v4-turbo"
+TTS_VOICE = "sarah"  # если выдаст ошибку голоса, проверь "george" или voice_id
 
 # Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
 OFFER_URL = ""
@@ -191,14 +190,10 @@ async def generate_audio(text: str) -> bytes:
     if not PROXYAPI_KEY:
         raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
 
-    safe_text = text[:4000]
-
     payload = {
         "model": TTS_MODEL,
-        "input": safe_text,
+        "input": text,
         "voice": TTS_VOICE,
-        "speed": TTS_SPEED,
-        "response_format": "mp3",
     }
 
     headers = {
@@ -211,8 +206,8 @@ async def generate_audio(text: str) -> bytes:
         async with session.post(PROXYAPI_TTS_URL, headers=headers, json=payload) as resp:
             if resp.status != 200:
                 err_text = await resp.text()
-                logging.error("ProxyAPI TTS error %s: %s", resp.status, err_text)
-                raise RuntimeError(f"Ошибка озвучки ({resp.status})")
+                logging.error("ProxyAPI ElevenLabs TTS error %s: %s", resp.status, err_text)
+                raise RuntimeError(f"Ошибка озвучки ({resp.status}): {err_text[:200]}")
             return await resp.read()
 
 
