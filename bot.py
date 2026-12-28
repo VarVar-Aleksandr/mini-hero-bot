@@ -20,7 +20,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -28,6 +30,7 @@ logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PROXYAPI_KEY = os.getenv("PROXYAPI_KEY")
+PAYMENT_PROVIDER_TOKEN = os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip()
 
 if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
@@ -46,21 +49,31 @@ BOT_USERNAME = "@TvoyMiniHeroBot"
 # Единый фирменный стиль комиксов
 FIXED_COMIC_STYLE_EN = (
     "Warm modern children's comic book illustration, cohesive hand-drawn dark ink outlines, "
-    "soft vibrant storybook colors, consistent warm lighting across every panel"
+    "soft vibrant storybook colors, consistent warm lighting and identical character proportions across every panel"
 )
+
+# Цены в рублях (активируются автоматически, когда задан PAYMENT_PROVIDER_TOKEN на Bothost)
+PRODUCT_PRICES_RUB = {
+    "gift": 399,
+    "motiv": 399,
+    "story_1": 149,
+    "story_3": 299,
+    "audio": 199,
+}
 
 # Целевой диапазон страниц комикса (не считая обложки)
 MIN_COMIC_PAGES = 4
 MAX_COMIC_PAGES = 6
 
-# Когда будет готова ссылка на оферту (например, Telegraph), вставь её сюда:
-OFFER_URL = ""
+# Ссылка на опубликованную публичную оферту
+OFFER_URL = "https://telegra.ph/Publichnaya-oferta-servisa-Tvoj-mini-geroj-12-28"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# Временное хранилище текстов аудиосказок для кнопки «Показать текст»
+# Временное хранилище данных для оплаты и аудиосказок
 AUDIO_TEXTS: dict[str, str] = {}
+PENDING_ORDERS: dict[str, dict] = {}
 
 _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _RESOLVED_FONT_BOLD: str | None = None
@@ -75,7 +88,6 @@ def _find_font_path(bold: bool = True) -> str | None:
 
     candidates = []
 
-    # 1. Встроенный шрифт с кириллицей внутри matplotlib (без интернета)
     try:
         import matplotlib
 
@@ -86,7 +98,6 @@ def _find_font_path(bold: bool = True) -> str | None:
     except Exception:
         pass
 
-    # 2. Стандартные системные пути Linux
     if bold:
         candidates.extend([
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -109,7 +120,6 @@ def _find_font_path(bold: bool = True) -> str | None:
             logging.info("Использую шрифт с кириллицей: %s", path)
             return path
 
-    # 3. Резервный поиск DejaVuSans в системе
     for root_dir in ("/usr/share/fonts", "/usr/local/share/fonts"):
         if not os.path.isdir(root_dir):
             continue
@@ -224,8 +234,8 @@ def audio_result_kb(story_id: str) -> InlineKeyboardMarkup:
 def story_tariff_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📖 Пробная сказка — 149 ₽", callback_data="story_mode:1")],
-            [InlineKeyboardButton(text="📚 Сборник из 3 сказок — 299 ₽", callback_data="story_mode:3")],
+            [InlineKeyboardButton(text=f"📖 Пробная сказка — {PRODUCT_PRICES_RUB['story_1']} ₽", callback_data="story_mode:1")],
+            [InlineKeyboardButton(text=f"📚 Сборник из 3 сказок — {PRODUCT_PRICES_RUB['story_3']} ₽", callback_data="story_mode:3")],
             [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
         ]
     )
@@ -356,22 +366,22 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         "- title: короткое яркое, журнальное название комикса на русском (до 4–5 слов, без кавычек).\n"
         "- subtitle: короткий цепляющий подзаголовок на русском (до 5–6 слов, например, «История одной большой победы»).\n"
         "- hero_description_en: ОЧЕНЬ конкретное и НЕИЗМЕННОЕ описание главного героя на английском: "
-        "пол, возраст, точный цвет и длина волос, цвет глаз, и ОДИН простой наряд с точными цветами. "
+        "пол, ТОЧНЫЙ возраст и детские пропорции ('young child with cute round face, small child stature, slightly larger expressive head'), "
+        "точный цвет и длина волос, цвет глаз, и ОДИН простой наряд с точными цветами. "
         "ВАЖНО: ЗАПРЕЩЕНО придумывать сложные принты, лица, монстров или логотипы на одежде — "
         "только однотонная вещь или ОДИН простой символ (например: 'wearing a solid bright blue hoodie with one simple white star on the chest, dark navy jeans, and white sneakers').\n"
-        "- secondary_characters: объект с 1–2 второстепенными персонажами, которые логично помогают или мешают герою в этой ситуации "
-        "(например, {\"mom\": \"...\"} или {\"snowman\": \"...\"}). "
+        "- secondary_characters: объект с 1–2 второстепенными персонажами, которые логично помогают или мешают герою в этой ситуации. "
         "Для КАЖДОГО пропиши короткий ключ на латинице и ОЧЕНЬ конкретное описание внешности и ОДНОГО наряда, "
-        "полностью ОТЛИЧАЮЩЕГОСЯ от одежды главного героя (чтобы нейросеть не путала их одежду).\n"
-        "- key_props_en: короткое неизменное описание 1–2 ключевых предметов сюжета на английском, если они есть "
-        "(например, 'a classic round soccer ball glowing softly with icy blue light'). Если особых предметов нет — пустая строка \"\".\n"
-        "- cover_prompt_en: описание динамичной, зрелищной сцены для обложки на английском (без текста, букв и облачков).\n"
+        "полностью ОТЛИЧАЮЩЕГОСЯ от одежды главного героя.\n"
+        "- key_props_en: короткое неизменное описание ОДНОГО ключевого предмета сюжета на английском (укажи точную форму и ОДИН точный цвет, например, "
+        "'a single small golden table lamp with a warm yellow trapezoid lampshade and brown wooden base'). Если особых предметов нет — пустая строка \"\".\n"
+        "- cover_prompt_en: описание ОДНОЙ цельной, динамичной сцены для обложки на английском (без коллажа, без текста, букв и облачков).\n"
         "- В hero_description_en, secondary_characters, key_props_en, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
-        "реальные торговые марки и имена героев Marvel/DC/Disney (Iron Man, Spider-Man, Mike Wazowski и т. п.).\n"
+        "реальные торговые марки и имена героев Marvel/DC/Disney.\n"
         f"- pages: массив от {MIN_COMIC_PAGES} до {MAX_COMIC_PAGES} объектов, у каждого:\n"
         "    - chapter_title: короткий заголовок главы на русском (например, «Глава 1: Загадочный подарок»).\n"
         "    - panels: массив РОВНО из 5 объектов (1 — широкий верхний, 2 — средний левый, 3 — средний правый, 4 — нижний левый, 5 — нижний правый):\n"
-        "        - prompt_en: описание сцены кадра на английском (только действие, поза, эмоция, кто в кадре и фон; без переодевания и без текста/облачков).\n"
+        "        - prompt_en: описание сцены кадра на английском (только действие, поза, эмоция, кто в кадре и фон; без переодевания, без дублирования предметов в обеих руках и без текста/облачков).\n"
         "        - narration_ru: короткий текст ОТ АВТОРА на русском (1 предложение, 35–75 символов). "
         "Обязательно заполняй для Panel 1 и там, где меняется место или время; в остальных можно оставить пустую строку \"\".\n"
         "        - dialogue_ru: живая реплика или короткий диалог на русском (1 предложение, 35–85 символов, без кавычек; "
@@ -448,14 +458,20 @@ async def generate_image_bytes(prompt: str) -> bytes:
 
 
 def format_all_characters_block(hero_en: str, secondary_chars: dict, key_props_en: str) -> str:
-    parts = [f"Main hero (keep exact same appearance and outfit in every panel): {hero_en}"]
+    parts = [
+        f"Main hero (CRITICAL: keep the EXACT SAME young child age, cute round face, small child stature, "
+        f"body proportions, hair and exact same outfit in EVERY single panel — never draw him older or taller): {hero_en}"
+    ]
     if isinstance(secondary_chars, dict) and secondary_chars:
         for k, desc in list(secondary_chars.items())[:2]:
             parts.append(
-                f"Supporting character '{k}' (NEVER wear the hero's clothes; keep exact own look): {desc}"
+                f"Supporting character '{k}' (NEVER wear the hero's clothes; keep exact own look and size): {desc}"
             )
     if key_props_en and key_props_en.strip():
-        parts.append(f"KEY PROP (identical shape, colors and pattern in every panel): {key_props_en.strip()}")
+        parts.append(
+            f"KEY PROP (draw ONLY ONE copy when held, NEVER duplicate in both hands; "
+            f"keep exact same shape, colors and material in every panel): {key_props_en.strip()}"
+        )
     return " | ".join(parts)
 
 
@@ -546,11 +562,12 @@ def draw_narration_box(
         return
 
     panel_w = x2 - x1
-    margin = 12
-    max_w = min(panel_w - margin * 2, int(panel_w * 0.78))
+    margin_x = 18
+    margin_top = 18
+    max_w = min(panel_w - margin_x * 2, int(panel_w * 0.76))
 
     font_size = 18 if panel_w > 600 else 16
-    wrap_width = 48 if panel_w > 600 else 34
+    wrap_width = 46 if panel_w > 600 else 32
     font = load_font(font_size, bold=False)
 
     lines = textwrap.wrap(clean_text, width=wrap_width)[:3]
@@ -570,8 +587,8 @@ def draw_narration_box(
     bw = min(max_w, max_line_w + pad_x * 2)
     bh = sum(line_heights) + (len(lines) - 1) * 5 + pad_y * 2
 
-    bx1 = x1 + margin if align == "left" else x2 - margin - bw
-    by1 = y1 + margin
+    bx1 = x1 + margin_x if align == "left" else x2 - margin_x - bw
+    by1 = y1 + margin_top
     bx2 = bx1 + bw
     by2 = by1 + bh
 
@@ -598,19 +615,19 @@ def draw_speech_bubble(
         return
 
     panel_w = x2 - x1
-    margin_x = 14
-    margin_bottom = 12
-    bubble_max_w = min(panel_w - margin_x * 2, int(panel_w * 0.88))
+    margin_x = 18
+    margin_bottom = 20
+    bubble_max_w = min(panel_w - margin_x * 2, int(panel_w * 0.86))
 
     if panel_w > 600:
         font_size = 20
-        wrap_width = 42
+        wrap_width = 40
     elif len(clean_text) <= 65:
         font_size = 18
-        wrap_width = 28
+        wrap_width = 27
     else:
         font_size = 16
-        wrap_width = 33
+        wrap_width = 32
 
     font = load_font(font_size, bold=True)
     lines = textwrap.wrap(clean_text, width=wrap_width)[:3]
@@ -664,7 +681,6 @@ def build_grid_page_image(
     canvas = Image.new("RGB", (W, H), (255, 250, 238))
     draw = ImageDraw.Draw(canvas)
 
-    # Шапка с заголовком главы
     margin_x = 46
     header_y1 = 36
     header_y2 = 114
@@ -683,7 +699,6 @@ def build_grid_page_image(
         ch_h = cb[3] - cb[1]
     draw.text(((W - cw) // 2, header_y1 + (header_y2 - header_y1 - ch_h) // 2 - 2), ch_text, font=ch_font, fill=(24, 24, 32))
 
-    # Область цельной страницы комикса (1+4)
     art_x1 = margin_x
     art_y1 = 136
     art_x2 = W - margin_x
@@ -696,18 +711,18 @@ def build_grid_page_image(
     canvas.paste(art_fit, (art_x1, art_y1))
     draw.rectangle([art_x1, art_y1, art_x2, art_y2], outline=(24, 24, 32), width=6)
 
-    # Примерные зоны 5 кадров внутри сетки 1+4 (1 широкий сверху + 2x2 снизу)
+    # Координаты 5 кадров внутри сетки 1+4 (34% верх + 66% низ 2x2)
     top_h = int(art_h * 0.34)
     mid_y = art_y1 + top_h
     low_h = (art_y2 - mid_y) // 2
     half_w = art_w // 2
 
     panel_rects = [
-        (art_x1, art_y1, art_x2, mid_y),                                 # 1: широкий верхний
-        (art_x1, mid_y, art_x1 + half_w, mid_y + low_h),                 # 2: средний левый
-        (art_x1 + half_w, mid_y, art_x2, mid_y + low_h),                 # 3: средний правый
-        (art_x1, mid_y + low_h, art_x1 + half_w, art_y2),                # 4: нижний левый
-        (art_x1 + half_w, mid_y + low_h, art_x2, art_y2),                # 5: нижний правый
+        (art_x1, art_y1, art_x2, mid_y),
+        (art_x1, mid_y, art_x1 + half_w, mid_y + low_h),
+        (art_x1 + half_w, mid_y, art_x2, mid_y + low_h),
+        (art_x1, mid_y + low_h, art_x1 + half_w, art_y2),
+        (art_x1 + half_w, mid_y + low_h, art_x2, art_y2),
     ]
 
     for i, rect in enumerate(panel_rects):
@@ -724,7 +739,6 @@ def build_grid_page_image(
             d_align = "right" if i == 0 else "center"
             draw_speech_bubble(draw, px1, py1, px2, py2, dialogue, align=d_align)
 
-    # Номер страницы
     page_font = load_font(28, bold=True)
     p_text = f"— {page_num} —"
     pb = draw.textbbox((0, 0), p_text, font=page_font)
@@ -732,7 +746,6 @@ def build_grid_page_image(
     page_y = H - 80 if is_last_page else H - 62
     draw.text(((W - pw) // 2, page_y), p_text, font=page_font, fill=(90, 90, 100))
 
-    # Подпись только на последней странице
     if is_last_page:
         sig_font = load_font(20, bold=False)
         sig_text = f"Создано в «Твой мини-герой» • {BOT_USERNAME}"
@@ -760,6 +773,201 @@ def build_pdf_bytes(images: list[Image.Image]) -> bytes:
         resolution=150.0,
     )
     return buf.getvalue()
+
+
+async def fulfill_order(message: Message, key: str, survey_text: str, story_count: int = 1):
+    if key == "story":
+        if story_count == 1:
+            wait_msg = await message.answer(
+                "✨ Пишу персональную сказку...\n"
+                "В зависимости от нагрузки это может занять до 1 минуты."
+            )
+        else:
+            wait_msg = await message.answer(
+                "✨ Пишу сборник из 3 разных сказок (1 из 3)...\n"
+                "В зависимости от нагрузки это может занять 1–2 минуты."
+            )
+
+        try:
+            used_titles = []
+            for i in range(story_count):
+                if story_count > 1 and i > 0:
+                    await wait_msg.edit_text(
+                        f"✨ Пишу сборник из 3 разных сказок ({i + 1} из 3)...\n"
+                        "Пожалуйста, подождите немного."
+                    )
+
+                story = await generate_story(survey_text, story_index=i, used_titles=used_titles)
+                first_line = story.splitlines()[0].strip() if story else ""
+                if first_line:
+                    used_titles.append(first_line)
+
+                prefix = f"📖 Сказка {i + 1} из {story_count}\n\n" if story_count > 1 else ""
+                markup = main_menu() if i == story_count - 1 else None
+                await message.answer(prefix + story, reply_markup=markup)
+
+            await wait_msg.delete()
+        except Exception as e:
+            logging.exception("Story generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать сказку ({e}).\n"
+                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
+                reply_markup=restart_kb(),
+            )
+        return
+
+    if key == "audio":
+        wait_msg = await message.answer(
+            "✨ Пишу уютную сказку перед сном (шаг 1 из 2)...\n"
+            "В зависимости от нагрузки это может занять до 1–2 минут."
+        )
+        try:
+            story = await generate_story(survey_text, for_audio=True)
+            first_line = story.splitlines()[0].strip() if story else "Персональная сказка"
+
+            await wait_msg.edit_text(
+                "🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...\n"
+                "Пожалуйста, подождите немного."
+            )
+            audio_bytes = await generate_audio(story)
+            audio_file = BufferedInputFile(audio_bytes, filename="mini_hero_story.mp3")
+
+            story_id = uuid.uuid4().hex[:8]
+            AUDIO_TEXTS[story_id] = story
+
+            await wait_msg.delete()
+            await message.answer_audio(
+                audio=audio_file,
+                title=first_line,
+                performer="Твой мини-герой",
+                caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
+                reply_markup=audio_result_kb(story_id),
+            )
+        except Exception as e:
+            logging.exception("Audio story generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать аудиосказку ({e}).\n"
+                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
+                reply_markup=restart_kb(),
+            )
+        return
+
+    if key in ("gift", "motiv"):
+        wait_msg = await message.answer(
+            "🎨 Пишу сценарий полноценного комикса...\n"
+            "Это займёт примерно 1–3 минуты. Пожалуйста, не закрывайте бота."
+        )
+        try:
+            script = await generate_comic_script(survey_text, mode=key)
+            comic_title = script.get("title", "Твой мини-герой")
+            subtitle = script.get("subtitle", "Персональная история • Выпуск №1")
+            hero_en = script.get(
+                "hero_description_en",
+                "a young child with cute round face, small child stature, wearing a solid blue hoodie with one simple white star, dark jeans, and white sneakers",
+            )
+            secondary_chars = script.get("secondary_characters") or {}
+            key_props_en = script.get("key_props_en") or ""
+            chars_block = format_all_characters_block(hero_en, secondary_chars, key_props_en)
+            no_text_suffix = (
+                " STRICTLY NO text, NO letters, NO words, NO speech bubbles, NO captions, NO page numbers."
+            )
+
+            raw_pages = script.get("pages") or []
+            pages_data = [p for p in raw_pages if isinstance(p, dict) and p.get("panels")][:MAX_COMIC_PAGES]
+            if not pages_data:
+                raise RuntimeError("Сценарий не содержит страниц для генерации")
+            total_pages = len(pages_data)
+
+            # 1. Цельная обложка (без коллажа и панелей)
+            await wait_msg.edit_text(f"🎨 Рисую обложку (0/{total_pages} страниц готово)...")
+            cover_prompt = (
+                "ONE single full-bleed vertical book cover illustration, NOT a comic page, "
+                "NO panels, NO grid, NO collage, NO split screen, NO inset frames. "
+                f"STYLE: {FIXED_COMIC_STYLE_EN}. "
+                f"CHARACTERS AND PROPS: {chars_block}. "
+                f"SCENE: {script.get('cover_prompt_en', '')}.{no_text_suffix}"
+            )
+            cover_raw = await generate_image_bytes(cover_prompt)
+            cover_img = build_cover_image(cover_raw, comic_title, subtitle)
+
+            # 2. Страницы комикса целиком (1+4 одним запросом на лист)
+            page_imgs: list[Image.Image] = []
+            for p_idx, page_obj in enumerate(pages_data, start=1):
+                await wait_msg.edit_text(
+                    f"🎨 Рисую страницу {p_idx} из {total_pages} (целый лист 1+4)..."
+                )
+                panels = (page_obj.get("panels") or [])[:5]
+                chapter_title = page_obj.get("chapter_title") or f"Глава {p_idx}"
+
+                panel_descs = []
+                slot_names = [
+                    "Panel 1 (top wide spanning full width, top 34% height)",
+                    "Panel 2 (middle-left)",
+                    "Panel 3 (middle-right)",
+                    "Panel 4 (bottom-left)",
+                    "Panel 5 (bottom-right)",
+                ]
+                for s_idx, slot in enumerate(slot_names):
+                    if s_idx < len(panels):
+                        p_en = (panels[s_idx].get("prompt_en") or "").strip()
+                        panel_descs.append(f"{slot}: {p_en}.")
+
+                grid_prompt = (
+                    "A single vertical comic book page with STRICTLY 5 rectangular panels: "
+                    "1 wide horizontal panel occupying the top 34% of the page height spanning the full width, "
+                    "and below it a symmetrical 2x2 grid of 4 equal rectangular panels occupying the bottom 66% of the page height. "
+                    "Every single panel (including the top wide panel) has a neat straight black border and thin white gutters separating them. "
+                    f"STYLE: {FIXED_COMIC_STYLE_EN}. "
+                    f"CHARACTERS AND PROPS: {chars_block}. "
+                    + " ".join(panel_descs)
+                    + no_text_suffix
+                )
+
+                page_raw = await generate_image_bytes(grid_prompt)
+                page_img = build_grid_page_image(
+                    page_raw,
+                    chapter_title=chapter_title,
+                    panels=panels,
+                    page_num=p_idx,
+                    is_last_page=(p_idx == total_pages),
+                )
+                page_imgs.append(page_img)
+
+            await wait_msg.edit_text("📚 Собираю альбом и PDF-журнал A4 для печати...")
+            all_images = [cover_img] + page_imgs
+            pdf_bytes = build_pdf_bytes(all_images)
+
+            media_group = []
+            for idx, im in enumerate(all_images):
+                jpg_bytes = image_to_jpeg_bytes(im)
+                filename = "cover.jpg" if idx == 0 else f"page_{idx}.jpg"
+                caption = (
+                    f"📕 {comic_title} (СПЕЦВЫПУСК)\n{subtitle}"
+                    if idx == 0
+                    else None
+                )
+                media_group.append(
+                    InputMediaPhoto(
+                        media=BufferedInputFile(jpg_bytes, filename=filename),
+                        caption=caption,
+                    )
+                )
+
+            await wait_msg.delete()
+            await message.answer_media_group(media=media_group)
+            await message.answer_document(
+                document=BufferedInputFile(pdf_bytes, filename="mini_hero_comic_A4.pdf"),
+                caption=f"📄 Ваш готовый комикс ({len(page_imgs)} стр. + обложка) в формате A4!",
+                reply_markup=main_menu(),
+            )
+        except Exception as e:
+            logging.exception("Comic generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать комикс ({e}).\n"
+                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
+                reply_markup=restart_kb(),
+            )
+        return
 
 
 @dp.message(CommandStart())
@@ -825,8 +1033,8 @@ async def pick_story_menu(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
         "📖 Выберите формат текстовой сказки:\n\n"
-        "• Пробная сказка — 149 ₽ (1 большая персональная история)\n"
-        "• Сборник из 3 сказок — 299 ₽ (3 разные истории по одной анкете)",
+        f"• Пробная сказка — {PRODUCT_PRICES_RUB['story_1']} ₽ (1 большая персональная история)\n"
+        f"• Сборник из 3 сказок — {PRODUCT_PRICES_RUB['story_3']} ₽ (3 разные истории по одной анкете)",
         reply_markup=story_tariff_menu(),
     )
     await callback.answer()
@@ -835,7 +1043,8 @@ async def pick_story_menu(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("story_mode:"))
 async def pick_story_mode(callback: CallbackQuery, state: FSMContext):
     count = int(callback.data.split(":")[1])
-    title = "📖 Пробная сказка (149 ₽)" if count == 1 else "📚 Сборник из 3 сказок (299 ₽)"
+    price = PRODUCT_PRICES_RUB["story_1"] if count == 1 else PRODUCT_PRICES_RUB["story_3"]
+    title = f"📖 Пробная сказка ({price} ₽)" if count == 1 else f"📚 Сборник из 3 сказок ({price} ₽)"
     await state.update_data(product_key="story", product_title=title, story_count=count)
     await state.set_state(OrderState.waiting_survey)
 
@@ -893,198 +1102,60 @@ async def show_audio_text(callback: CallbackQuery):
 async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("product_key")
+    product_title = data.get("product_title", "Заказ")
     story_count = data.get("story_count", 1)
+    survey_text = message.text or ""
     await state.clear()
 
-    if key == "story":
-        if story_count == 1:
-            wait_msg = await message.answer(
-                "✨ Пишу персональную сказку...\n"
-                "В зависимости от нагрузки это может занять до 1 минуты."
-            )
-        else:
-            wait_msg = await message.answer(
-                "✨ Пишу сборник из 3 разных сказок (1 из 3)...\n"
-                "В зависимости от нагрузки это может занять 1–2 минуты."
-            )
-
-        try:
-            used_titles = []
-            for i in range(story_count):
-                if story_count > 1 and i > 0:
-                    await wait_msg.edit_text(
-                        f"✨ Пишу сборник из 3 разных сказок ({i + 1} из 3)...\n"
-                        "Пожалуйста, подождите немного."
-                    )
-
-                story = await generate_story(message.text or "", story_index=i, used_titles=used_titles)
-                first_line = story.splitlines()[0].strip() if story else ""
-                if first_line:
-                    used_titles.append(first_line)
-
-                prefix = f"📖 Сказка {i + 1} из {story_count}\n\n" if story_count > 1 else ""
-                markup = main_menu() if i == story_count - 1 else None
-                await message.answer(prefix + story, reply_markup=markup)
-
-            await wait_msg.delete()
-        except Exception as e:
-            logging.exception("Story generation failed")
-            await wait_msg.edit_text(
-                f"Не удалось создать сказку ({e}).\n"
-                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
-                reply_markup=restart_kb(),
-            )
+    # Если токен ЮKassa / Telegram Payments не задан — сразу запускаем генерацию (режим тестирования)
+    if not PAYMENT_PROVIDER_TOKEN:
+        await fulfill_order(message, key, survey_text, story_count=story_count)
         return
 
-    if key == "audio":
-        wait_msg = await message.answer(
-            "✨ Пишу уютную сказку перед сном (шаг 1 из 2)...\n"
-            "В зависимости от нагрузки это может занять до 1–2 минут."
+    # Режим автоматической оплаты через Telegram Payments (ЮKassa)
+    price_key = "story_1" if (key == "story" and story_count == 1) else ("story_3" if key == "story" else key)
+    price_rub = PRODUCT_PRICES_RUB.get(price_key, 399)
+    order_id = uuid.uuid4().hex[:12]
+    PENDING_ORDERS[order_id] = {
+        "key": key,
+        "survey_text": survey_text,
+        "story_count": story_count,
+    }
+
+    await message.answer_invoice(
+        title=product_title[:32],
+        description="Персональный заказ по вашей анкете («Твой мини-герой»).",
+        payload=order_id,
+        provider_token=PAYMENT_PROVIDER_TOKEN,
+        currency="RUB",
+        prices=[LabeledPrice(label=product_title[:32], amount=price_rub * 100)],
+        start_parameter=f"order_{order_id}",
+    )
+
+
+@dp.pre_checkout_query()
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def process_successful_payment(message: Message):
+    order_id = message.successful_payment.invoice_payload
+    order = PENDING_ORDERS.pop(order_id, None)
+    if not order:
+        await message.answer(
+            "Оплата получена, но данные анкеты потерялись (бот перезапускался). "
+            "Пожалуйста, напишите @VarVar1911 — мы сразу выполним ваш заказ!",
+            reply_markup=main_menu(),
         )
-        try:
-            story = await generate_story(message.text or "", for_audio=True)
-            first_line = story.splitlines()[0].strip() if story else "Персональная сказка"
-
-            await wait_msg.edit_text(
-                "🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...\n"
-                "Пожалуйста, подождите немного."
-            )
-            audio_bytes = await generate_audio(story)
-            audio_file = BufferedInputFile(audio_bytes, filename="mini_hero_story.mp3")
-
-            story_id = uuid.uuid4().hex[:8]
-            AUDIO_TEXTS[story_id] = story
-
-            await wait_msg.delete()
-            await message.answer_audio(
-                audio=audio_file,
-                title=first_line,
-                performer="Твой мини-герой",
-                caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
-                reply_markup=audio_result_kb(story_id),
-            )
-        except Exception as e:
-            logging.exception("Audio story generation failed")
-            await wait_msg.edit_text(
-                f"Не удалось создать аудиосказку ({e}).\n"
-                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
-                reply_markup=restart_kb(),
-            )
         return
 
-    if key in ("gift", "motiv"):
-        wait_msg = await message.answer(
-            "🎨 Пишу сценарий полноценного комикса...\n"
-            "Это займёт примерно 1–3 минуты. Пожалуйста, не закрывайте бота."
-        )
-        try:
-            script = await generate_comic_script(message.text or "", mode=key)
-            comic_title = script.get("title", "Твой мини-герой")
-            subtitle = script.get("subtitle", "Персональная история • Выпуск №1")
-            hero_en = script.get(
-                "hero_description_en",
-                "a cheerful child wearing a solid blue hoodie with one simple white star, dark jeans, and white sneakers",
-            )
-            secondary_chars = script.get("secondary_characters") or {}
-            key_props_en = script.get("key_props_en") or ""
-            chars_block = format_all_characters_block(hero_en, secondary_chars, key_props_en)
-            no_text_suffix = (
-                " STRICTLY NO text, NO letters, NO words, NO speech bubbles, NO captions, NO page numbers."
-            )
-
-            raw_pages = script.get("pages") or []
-            pages_data = [p for p in raw_pages if isinstance(p, dict) and p.get("panels")][:MAX_COMIC_PAGES]
-            if not pages_data:
-                raise RuntimeError("Сценарий не содержит страниц для генерации")
-            total_pages = len(pages_data)
-
-            # 1. Обложка
-            await wait_msg.edit_text(f"🎨 Рисую обложку (0/{total_pages} страниц готово)...")
-            cover_prompt = (
-                f"STYLE: {FIXED_COMIC_STYLE_EN}. "
-                f"CHARACTERS AND PROPS: {chars_block}. "
-                f"SCENE: {script.get('cover_prompt_en', '')}.{no_text_suffix}"
-            )
-            cover_raw = await generate_image_bytes(cover_prompt)
-            cover_img = build_cover_image(cover_raw, comic_title, subtitle)
-
-            # 2. Страницы комикса целиком (1+4 одним запросом на лист)
-            page_imgs: list[Image.Image] = []
-            for p_idx, page_obj in enumerate(pages_data, start=1):
-                await wait_msg.edit_text(
-                    f"🎨 Рисую страницу {p_idx} из {total_pages} (целый лист 1+4)..."
-                )
-                panels = (page_obj.get("panels") or [])[:5]
-                chapter_title = page_obj.get("chapter_title") or f"Глава {p_idx}"
-
-                panel_descs = []
-                slot_names = [
-                    "Panel 1 (top wide spanning full width)",
-                    "Panel 2 (middle-left)",
-                    "Panel 3 (middle-right)",
-                    "Panel 4 (bottom-left)",
-                    "Panel 5 (bottom-right)",
-                ]
-                for s_idx, slot in enumerate(slot_names):
-                    if s_idx < len(panels):
-                        p_en = (panels[s_idx].get("prompt_en") or "").strip()
-                        panel_descs.append(f"{slot}: {p_en}.")
-
-                grid_prompt = (
-                    "A single vertical comic book page with exactly 5 panels: "
-                    "1 wide horizontal panel on top spanning the full width, and below it a clean 2x2 grid of 4 equal rectangular panels. "
-                    "Every single panel (including the top wide panel) has a neat straight black border and thin white gutters separating them. "
-                    f"STYLE: {FIXED_COMIC_STYLE_EN}. "
-                    f"CHARACTERS AND PROPS: {chars_block}. "
-                    + " ".join(panel_descs)
-                    + no_text_suffix
-                )
-
-                page_raw = await generate_image_bytes(grid_prompt)
-                page_img = build_grid_page_image(
-                    page_raw,
-                    chapter_title=chapter_title,
-                    panels=panels,
-                    page_num=p_idx,
-                    is_last_page=(p_idx == total_pages),
-                )
-                page_imgs.append(page_img)
-
-            await wait_msg.edit_text("📚 Собираю альбом и PDF-журнал A4 для печати...")
-            all_images = [cover_img] + page_imgs
-            pdf_bytes = build_pdf_bytes(all_images)
-
-            media_group = []
-            for idx, im in enumerate(all_images):
-                jpg_bytes = image_to_jpeg_bytes(im)
-                filename = "cover.jpg" if idx == 0 else f"page_{idx}.jpg"
-                caption = (
-                    f"📕 {comic_title} (СПЕЦВЫПУСК)\n{subtitle}"
-                    if idx == 0
-                    else None
-                )
-                media_group.append(
-                    InputMediaPhoto(
-                        media=BufferedInputFile(jpg_bytes, filename=filename),
-                        caption=caption,
-                    )
-                )
-
-            await wait_msg.delete()
-            await message.answer_media_group(media=media_group)
-            await message.answer_document(
-                document=BufferedInputFile(pdf_bytes, filename="mini_hero_comic_A4.pdf"),
-                caption=f"📄 Ваш готовый комикс ({len(page_imgs)} стр. + обложка) в формате A4!",
-                reply_markup=main_menu(),
-            )
-        except Exception as e:
-            logging.exception("Comic generation failed")
-            await wait_msg.edit_text(
-                f"Не удалось создать комикс ({e}).\n"
-                "Проверьте баланс ProxyAPI и переменную PROXYAPI_KEY.",
-                reply_markup=restart_kb(),
-            )
-        return
+    await fulfill_order(
+        message,
+        key=order["key"],
+        survey_text=order["survey_text"],
+        story_count=order.get("story_count", 1),
+    )
 
 
 async def main():
