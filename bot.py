@@ -204,6 +204,10 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
             [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
+            [
+                InlineKeyboardButton(text="🧪 Тест 2×2", callback_data="test_grid:2x2"),
+                InlineKeyboardButton(text="🧪 Тест 1+4", callback_data="test_grid:1x4"),
+            ],
             [InlineKeyboardButton(text="🔄 Перезапустить бота", callback_data="back_main")],
         ]
     )
@@ -588,7 +592,6 @@ def draw_narration_box(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
     bx2 = bx1 + bw
     by2 = by1 + bh
 
-    # Аккуратная кремовая плашка автора с тёмной рамкой
     draw.rectangle([bx1 + 3, by1 + 3, bx2 + 3, by2 + 3], fill=(24, 24, 32))
     draw.rectangle([bx1, by1, bx2, by2], fill=(255, 245, 196), outline=(24, 24, 32), width=3)
 
@@ -636,7 +639,6 @@ def draw_speech_bubble(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2:
     bw = min(bubble_max_w, max_line_w + pad_x * 2)
     bh = sum(line_heights) + (len(lines) - 1) * 6 + pad_y * 2
 
-    # Размещаем облачко внизу кадра — не перекрывает плашку автора сверху и не обрезается рамкой
     bx1 = x1 + (panel_w - bw) // 2
     by2 = y2 - margin_bottom
     by1 = by2 - bh
@@ -692,7 +694,6 @@ def build_page_image(
         if i < len(dialogues) and dialogues[i]:
             draw_speech_bubble(draw, px, py, px + cell_w, py + cell_h, dialogues[i])
 
-    # Номер страницы
     page_font = load_font(28, bold=True)
     p_text = f"— {page_num} —"
     pb = draw.textbbox((0, 0), p_text, font=page_font)
@@ -700,7 +701,6 @@ def build_page_image(
     page_y = H - 82 if is_last_page else H - 64
     draw.text(((W - pw) // 2, page_y), p_text, font=page_font, fill=(90, 90, 100))
 
-    # Аккуратная издательская подпись только на последней странице
     if is_last_page:
         sig_font = load_font(20, bold=False)
         sig_text = f"Создано в «Твой мини-герой» • {BOT_USERNAME}"
@@ -857,6 +857,60 @@ async def show_audio_text(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("test_grid:"))
+async def test_grid_page(callback: CallbackQuery):
+    layout = callback.data.split(":")[1]
+    wait_msg = await callback.message.answer(f"🧪 Генерирую тестовый лист ({layout}) одним запросом...")
+    await callback.answer()
+
+    if layout == "2x2":
+        grid_desc = (
+            "A single vertical comic book page with a clean 2x2 grid of 4 equal rectangular panels "
+            "separated by neat straight white gutters and thin black panel borders."
+        )
+        panels_desc = (
+            "Panel 1 (top-left): inside a cozy room near a decorated Christmas tree, the boy opens a gift box and smiles holding the glowing blue soccer ball. "
+            "Panel 2 (top-right): outdoors in a snowy backyard, the glowing blue soccer ball floats in the air while the boy reaches up in amazement. "
+            "Panel 3 (bottom-left): behind a snowdrift, the friendly snowman waves hello as the boy holds the glowing blue soccer ball. "
+            "Panel 4 (bottom-right): the boy and the snowman run happily together down a snowy path following the floating glowing blue soccer ball."
+        )
+    else:
+        grid_desc = (
+            "A single vertical comic book page with 5 panels: 1 wide horizontal panel on top spanning the full width, "
+            "and below it a clean 2x2 grid of 4 equal panels. Neat straight white gutters and thin black panel borders."
+        )
+        panels_desc = (
+            "Panel 1 (top wide): snowy winter courtyard at twilight with a decorated Christmas tree visible in the window, the boy stands excited holding the glowing blue soccer ball. "
+            "Panel 2 (middle-left): close-up of the boy watching in wonder as the glowing blue soccer ball lifts off the snow. "
+            "Panel 3 (middle-right): the friendly snowman steps out from behind a snowdrift and waves cheerfully. "
+            "Panel 4 (bottom-left): the boy and the snowman look together toward a shimmering icy path ahead. "
+            "Panel 5 (bottom-right): the boy and the snowman run happily toward the snowy forest following the floating glowing blue soccer ball."
+        )
+
+    prompt = (
+        f"{grid_desc} "
+        "STYLE: Warm modern children's comic book illustration, cohesive hand-drawn ink outlines, soft vibrant storybook colors, consistent lighting across every panel. "
+        "CHARACTERS (identical appearance and exact same outfits in every panel): "
+        "Boy named Sasha: 8-year-old boy, short light-brown hair, bright blue eyes, wearing a solid bright red hoodie with one simple white snowflake on the chest, dark blue jeans, and white sneakers. "
+        "Snowman: small cheerful round snowman with carrot nose, black coal eyes, solid red knit scarf, and solid green mittens. "
+        "KEY PROP (identical in every panel): a classic round soccer ball glowing softly with icy blue light and geometric crystal patterns. "
+        f"{panels_desc} "
+        "STRICTLY NO text, NO letters, NO words, NO speech bubbles, NO captions, NO page numbers."
+    )
+
+    try:
+        raw_img = await generate_image_bytes(prompt)
+        await wait_msg.delete()
+        await callback.message.answer_photo(
+            photo=BufferedInputFile(raw_img, filename=f"test_{layout}.jpg"),
+            caption=f"🧪 Результат теста ({layout}) — 1 запрос в Recraft",
+            reply_markup=main_menu(),
+        )
+    except Exception as e:
+        logging.exception("Grid test failed")
+        await wait_msg.edit_text(f"Ошибка теста: {e}", reply_markup=restart_kb())
+
+
 @dp.message(OrderState.waiting_survey)
 async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
@@ -960,7 +1014,6 @@ async def got_survey(message: Message, state: FSMContext):
             )
             prompt_suffix = " NO text, NO letters, NO words, NO speech bubbles, NO captions."
 
-            # Берём ровно те страницы, которые реально создал сценарист (без заглушек)
             raw_pages = script.get("pages") or []
             pages_data = [p for p in raw_pages if isinstance(p, dict) and p.get("panels")][:MAX_COMIC_PAGES]
             if not pages_data:
