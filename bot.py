@@ -45,6 +45,8 @@ DB_PATH = os.getenv("DB_PATH", "bot.db")
 GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
 GOOGLE_CREDS_JSON = os.getenv("GOOGLE_CREDS_JSON", "").strip()
 
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "790323892"))
+
 if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
 
@@ -70,10 +72,12 @@ FIXED_COMIC_STYLE_EN = (
     "soft vibrant storybook colors, consistent warm lighting and identical character proportions across every panel"
 )
 
-# Дополнительные правила прорисовки сложных деталей (глаза динозавров, панели мяча)
+# Универсальные правила качества для любых персонажей и предметов
 DETAIL_QUALITY_EN = (
-    "If dinosaurs or animals appear, draw cute expressive friendly eyes with clear round pupils, irises and bright white catchlights (never blank or creepy eyes). "
-    "If a soccer ball/football appears, draw a clean classic round ball with accurate crisp black-and-white pentagon and hexagon panels (never warped or messy patterns)."
+    "All living characters and creatures must have cute, expressive, friendly eyes with clear round pupils and bright white catchlights (never blank or creepy eyes), "
+    "natural body proportions, and anatomically correct hands with 5 fingers. "
+    "All objects, props, and equipment must have clean, realistic, symmetrical geometry without warping or messy patterns. "
+    "Draw STRICTLY ONLY the characters and objects explicitly mentioned in the scene description — never add random extra items, duplicate characters, or clones in the background."
 )
 
 # Цены в рублях (активируются автоматически, когда задан PAYMENT_PROVIDER_TOKEN на Bothost)
@@ -112,17 +116,17 @@ SUBSCRIPTION_PACKS = {
 COLORING_PAGES_COUNT = 4
 
 # Целевой диапазон страниц комикса (не считая обложки)
-MIN_COMIC_PAGES = 4
+MIN_COMIC_PAGES = 5
 MAX_COMIC_PAGES = 6
+
+# Минимальная длина текстовой анкеты
+MIN_SURVEY_LENGTH = 25
 
 # Ссылка на опубликованную публичную оферту
 OFFER_URL = "https://telegra.ph/Publichnaya-oferta-servisa-Tvoj-mini-geroj-12-28"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
-
-# Временное хранилище текстов аудиосказок (для кнопки «Показать текст»)
-AUDIO_TEXTS: dict[str, str] = {}
 
 _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _RESOLVED_FONT_BOLD: str | None = None
@@ -133,6 +137,51 @@ _GSHEET_BOOK = None
 _WS_BALANCES = None
 _WS_PENDING = None
 _WS_HISTORY = None
+
+
+# ==================== УТИЛИТЫ: RETRY, УВЕДОМЛЕНИЯ, РАЗБИЕНИЕ ТЕКСТА ====================
+
+async def with_retry(coro_factory, retries: int = 1, delay_sec: float = 4.0):
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return await coro_factory()
+        except Exception as e:
+            last_exc = e
+            if attempt < retries:
+                logging.warning("Попытка %d не удалась (%s). Повтор через %.1f сек...", attempt + 1, e, delay_sec)
+                await asyncio.sleep(delay_sec)
+    raise last_exc
+
+
+async def notify_admin(text: str):
+    if not ADMIN_CHAT_ID:
+        return
+    try:
+        await bot.send_message(ADMIN_CHAT_ID, text[:4000])
+    except Exception as e:
+        logging.warning("Не удалось отправить уведомление админу: %s", e)
+
+
+def split_text_chunks(text: str, limit: int = 3900) -> list[str]:
+    clean = (text or "").strip()
+    if len(clean) <= limit:
+        return [clean] if clean else []
+    chunks = []
+    remaining = clean
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 # ==================== GOOGLE SHEETS + SQLite FALLBACK ====================
@@ -432,6 +481,16 @@ def format_balance_text(bal: dict[str, int]) -> str:
     )
 
 
+def credit_info_for_order(key: str, story_count: int = 1) -> tuple[str, int, str]:
+    if key in ("gift", "motiv"):
+        return "comics", 1, "1 комикс"
+    if key == "coloring":
+        return "coloring", 1, "1 раскраска"
+    if key == "audio":
+        return "audio", 1, "1 аудиосказка"
+    return "story", story_count, f"{story_count} сказ."
+
+
 # ==================== ШРИФТЫ ====================
 
 def _find_font_path(bold: bool = True) -> str | None:
@@ -518,6 +577,10 @@ class OrderState(StatesGroup):
     waiting_survey = State()
 
 
+class ReviewState(StatesGroup):
+    waiting_review = State()
+
+
 PRODUCTS = {
     "gift": {
         "title": "🎉 Комикс в подарок",
@@ -578,6 +641,15 @@ def main_menu() -> InlineKeyboardMarkup:
     )
 
 
+def after_order_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Оставить отзыв", callback_data="leave_review")],
+            [InlineKeyboardButton(text="🔄 В главное меню", callback_data="back_main")],
+        ]
+    )
+
+
 def club_menu() -> InlineKeyboardMarkup:
     rows = []
     for pack_id, pack in SUBSCRIPTION_PACKS.items():
@@ -595,15 +667,6 @@ def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
-        ]
-    )
-
-
-def audio_result_kb(story_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="📄 Показать текст сказки", callback_data=f"show_text:{story_id}")],
-            [InlineKeyboardButton(text="🔄 В главное меню", callback_data="back_main")],
         ]
     )
 
@@ -634,8 +697,15 @@ async def generate_story(
             "нежная, уютная, спокойная сказка для прослушивания перед сном, "
             "с мягким темпом и доброй, убаюкивающей концовкой"
         )
+        length_rule = (
+            "- Объём: 650–800 слов (примерно 4200–5200 символов, на 5–6 минут спокойного чтения вслух). "
+            "Не растягивай «водой» — сделай 3–4 насыщенных этапа приключения и мягкую концовку."
+        )
+        max_tokens = 2400
     else:
         mood = STORY_MODES[story_index % len(STORY_MODES)]
+        length_rule = "- Объём: 500–600 слов (примерно 3200–3700 символов), строго без markdown-звёздочек."
+        max_tokens = 1800
 
     avoid_block = ""
     if used_titles:
@@ -658,7 +728,8 @@ async def generate_story(
         "- Пиши на безупречном, естественном русском языке без опечаток, склеенных слов и странных оборотов.\n"
         "- Тщательно проверяй сочетаемость слов, падежи, предлоги и слитное/раздельное написание «не».\n"
         "- Первую строку (название) пиши обычным текстом, без звёздочек ** и кавычек.\n"
-        "- Объём: 500–600 слов (примерно 3200–3700 символов), строго без markdown-звёздочек."
+        f"{length_rule}\n"
+        "- Строго без markdown-звёздочек."
         f"{avoid_block}"
     )
 
@@ -669,7 +740,7 @@ async def generate_story(
             {"role": "user", "content": f"Анкета ребёнка:\n{survey_text}"},
         ],
         "temperature": 0.65,
-        "max_tokens": 1800,
+        "max_tokens": max_tokens,
     }
 
     headers = {
@@ -677,7 +748,7 @@ async def generate_story(
         "Content-Type": "application/json",
     }
 
-    timeout = aiohttp.ClientTimeout(total=90)
+    timeout = aiohttp.ClientTimeout(total=100)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(PROXYAPI_URL, headers=headers, json=payload) as resp:
             data = await resp.json()
@@ -703,7 +774,7 @@ async def generate_audio(text: str) -> bytes:
         "Content-Type": "application/json",
     }
 
-    timeout = aiohttp.ClientTimeout(total=120)
+    timeout = aiohttp.ClientTimeout(total=150)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(PROXYAPI_TTS_URL, headers=headers, json=payload) as resp:
             if resp.status != 200:
@@ -723,16 +794,16 @@ async def generate_coloring_plan(survey_text: str, pages_count: int = COLORING_P
         "для персональной раскраски в формате СТРОГОГО JSON:\n"
         "- child_name: имя в именительном падеже (например: «Артём», «Алиса», «Саша»).\n"
         "- hero_description_en: ЧЁТКОЕ и НЕИЗМЕННОЕ описание главного героя на английском для чёрно-белой раскраски. "
-        "Обязательно явно укажи ПОЛ (boy/girl или man/woman) и возраст из анкеты (если указан), "
-        "короткую/длинную причёску (точно как в анкете, чтобы нельзя было перепутать пол), "
+        "Обязательно явно укажи ПОЛ (boy/girl) и возраст из анкеты (если указан), "
+        "короткую/длинную причёску (точно как в анкете), 'no glasses' (если очки НЕ указаны в анкете), "
         "простую одежду без мелких логотипов и без указания цветов.\n"
         f"- scenes: массив РОВНО из {pages_count} объектов, у каждого:\n"
         "    - title_ru: короткое название сцены (2–4 слова на русском).\n"
         "    - prompt_en: описание ОДНОЙ крупной, вертикальной (portrait) сцены на английском во весь лист "
         "(главный герой крупным планом с выразительным лицом и обеими руками в естественных позах + тема из анкеты; "
         "достаточно крупных деталей для интересного раскрашивания; "
-        "если есть динозавры — обязательно укажи cute friendly eyes with clear pupils; "
-        "если есть футбольный мяч — укажи classic soccer ball with neat pentagon and hexagon panels; "
+        "все существа должны иметь добрые выразительные глаза со зрачками, а предметы — ровную симметричную форму; "
+        "рисуй ТОЛЬКО то, что относится к этой конкретной сцене, без лишних случайных предметов; "
         "без текста, букв, цифр, логотипов и защищённых персонажей Marvel/DC/Disney).\n"
         "Верни ТОЛЬКО валидный JSON."
     )
@@ -784,19 +855,20 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
 
     system_prompt = (
         f"Ты талантливый сценарист детских комиксов проекта «Твой мини-герой». Создай полноценный {mode_desc} "
-        f"в формате СТРОГОГО JSON: обложка + от {MIN_COMIC_PAGES} до {MAX_COMIC_PAGES} ЗАКОНЧЕННЫХ страниц "
-        "(оптимально 5 страниц), на КАЖДОЙ странице РОВНО 5 кадров в вёрстке 1+4 "
+        f"в формате СТРОГОГО JSON: обложка + РОВНО от {MIN_COMIC_PAGES} до {MAX_COMIC_PAGES} ЗАКОНЧЕННЫХ страниц "
+        f"(СТРОГО НЕ МЕНЕЕ {MIN_COMIC_PAGES} страниц, чтобы сюжет не был скомканным!), "
+        "на КАЖДОЙ странице РОВНО 5 кадров в вёрстке 1+4 "
         "(Panel 1 — широкий верхний кадр на всю ширину, Panels 2–5 — сетка 2×2 ниже).\n"
         "Сюжетная дуга:\n"
         "- Страница 1: яркое знакомство с героем, его миром и завязка/проблема.\n"
-        "- Средние страницы: появление помощника или препятствия, развитие событий, поворот и испытание.\n"
+        "- Средние страницы (2–4): появление помощника или препятствия, полноценное развитие событий, поворот и испытание.\n"
         "- Последняя страница: кульминация, победа и тёплый, вдохновляющий финал.\n\n"
         "Требования к полям JSON:\n"
         "- title: короткое яркое, журнальное название комикса на русском (до 4–5 слов, без кавычек).\n"
         "- subtitle: короткий цепляющий подзаголовок на русском (до 5–6 слов, например, «История одной большой победы»).\n"
         "- hero_description_en: ОЧЕНЬ конкретное и НЕИЗМЕННОЕ описание главного героя на английском: "
         "пол, ТОЧНЫЙ возраст и детские пропорции ('young child with cute round face, small child stature, slightly larger expressive head'), "
-        "точный цвет и длина волос, цвет глаз, и ОДИН простой наряд с точными цветами. "
+        "точный цвет и длина волос, цвет глаз, явно укажи 'no glasses' (если очки НЕ указаны в анкете), и ОДИН простой наряд с точными цветами. "
         "ВАЖНО: ЗАПРЕЩЕНО придумывать сложные принты, лица, монстров или логотипы на одежде — "
         "только однотонная вещь или ОДИН простой символ (например: 'wearing a solid bright blue hoodie with one simple white star on the chest, dark navy jeans, and white sneakers').\n"
         "- secondary_characters: объект с 1–2 второстепенными персонажами, которые логично помогают или мешают герою в этой ситуации. "
@@ -807,15 +879,16 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         "- cover_prompt_en: описание ОДНОЙ цельной, динамичной сцены для обложки на английском (без коллажа, без текста, букв и облачков).\n"
         "- В hero_description_en, secondary_characters, key_props_en, cover_prompt_en и prompt_en ЗАПРЕЩЕНО упоминать "
         "реальные торговые марки и имена героев Marvel/DC/Disney.\n"
-        f"- pages: массив от {MIN_COMIC_PAGES} до {MAX_COMIC_PAGES} объектов, у каждого:\n"
+        f"- pages: массив из {MIN_COMIC_PAGES}–{MAX_COMIC_PAGES} объектов (минимум {MIN_COMIC_PAGES}!), у каждого:\n"
         "    - chapter_title: короткий заголовок главы на русском (например, «Глава 1: Загадочный подарок»).\n"
         "    - panels: массив РОВНО из 5 объектов (1 — широкий верхний, 2 — средний левый, 3 — средний правый, 4 — нижний левый, 5 — нижний правый):\n"
-        "        - prompt_en: описание сцены кадра на английском (только действие, поза, эмоция, кто в кадре и фон; без переодевания, без дублирования предметов в обеих руках и без текста/облачков).\n"
+        "        - prompt_en: описание сцены кадра на английском (только действие, поза, эмоция, КТО именно в кадре и фон; "
+        "НЕ включай второстепенного персонажа в кадры до его знакомства по сюжету; без переодевания, без дублирования предметов или людей и без текста/облачков).\n"
         "        - narration_ru: короткий текст ОТ АВТОРА на русском (1 предложение, 35–75 символов). "
         "Обязательно заполняй для Panel 1 и там, где меняется место или время; в остальных можно оставить пустую строку \"\".\n"
         "        - dialogue_ru: живая реплика или короткий диалог на русском (1 предложение, 35–85 символов, без кавычек; "
         "если говорит второстепенный герой — начни с имени, например: «Снежный: Идём скорее!»).\n"
-        "Пиши чистым, грамотным, увлекательным русским языком. Верни ТОЛЬКО валидный JSON."
+        "Пиши чистым, грамотным, увлекательным русским языком, тщательно проверяй падежи и согласование слов. Верни ТОЛЬКО валидный JSON."
     )
 
     payload = {
@@ -826,7 +899,7 @@ async def generate_comic_script(survey_text: str, mode: str) -> dict:
         ],
         "response_format": {"type": "json_object"},
         "temperature": 0.65,
-        "max_tokens": 5800,
+        "max_tokens": 6200,
     }
 
     headers = {
@@ -889,16 +962,18 @@ async def generate_image_bytes(prompt: str) -> bytes:
 def format_all_characters_block(hero_en: str, secondary_chars: dict, key_props_en: str) -> str:
     parts = [
         f"Main hero (CRITICAL: keep the EXACT SAME young child age, cute round face, small child stature, "
-        f"body proportions, hair and exact same outfit in EVERY single panel — never draw him older or taller): {hero_en}"
+        f"body proportions, hair, exact same outfit and accessories — never add glasses if not specified, "
+        f"never duplicate the hero in the same panel or background): {hero_en}"
     ]
     if isinstance(secondary_chars, dict) and secondary_chars:
         for k, desc in list(secondary_chars.items())[:2]:
             parts.append(
-                f"Supporting character '{k}' (NEVER wear the hero's clothes; keep exact own look and size): {desc}"
+                f"Supporting character '{k}' (ONLY draw when explicitly mentioned in that panel; "
+                f"NEVER wear the hero's clothes; NEVER duplicate): {desc}"
             )
     if key_props_en and key_props_en.strip():
         parts.append(
-            f"KEY PROP (draw ONLY ONE copy when held, NEVER duplicate in both hands; "
+            f"KEY PROP (draw ONLY ONE copy when mentioned, NEVER duplicate in the same panel; "
             f"keep exact same shape, colors and material in every panel): {key_props_en.strip()}"
         )
     return " | ".join(parts)
@@ -928,7 +1003,6 @@ def build_coloring_page_image(
     art_h = box_y2 - box_y1
 
     art = Image.open(io.BytesIO(art_bytes)).convert("L")
-    # Мягкий контраст: белый фон остаётся белым, но тонкие линии лица и рук не пропадают
     art = art.point(lambda p: 255 if p > 235 else (0 if p < 80 else int((p - 80) * 255 / 155)))
     art_fit = ImageOps.fit(
         art.convert("RGB"),
@@ -1242,7 +1316,52 @@ def build_pdf_bytes(images: list[Image.Image]) -> bytes:
 
 # ==================== ВЫПОЛНЕНИЕ ЗАКАЗА ====================
 
-async def fulfill_order(message: Message, key: str, survey_text: str, story_count: int = 1):
+async def _handle_generation_error(
+    wait_msg: Message,
+    user_id: int,
+    username: str,
+    key: str,
+    item_label: str,
+    err: Exception,
+    story_count: int = 1,
+    refund_on_fail: bool = False,
+):
+    logging.exception("Generation failed for %s", item_label)
+    log_history(user_id, username, "Ошибка генерации", item_label, 0, "Генерация", str(err)[:120])
+
+    refund_note = ""
+    if refund_on_fail:
+        credit_key, credit_amount, credit_label = credit_info_for_order(key, story_count=story_count)
+        add_balance(user_id, username=username, **{credit_key: credit_amount})
+        log_history(user_id, username, "Автовозврат", item_label, 0, "Сбой API", f"+{credit_label}")
+        refund_note = (
+            f"\n\n✅ На ваш баланс автоматически возвращено: {credit_label}.\n"
+            "Можете попробовать создать заказ ещё раз!"
+        )
+
+    await notify_admin(
+        f"⚠️ Ошибка генерации\n"
+        f"Клиент: {user_id} (@{username or 'без_юзернейма'})\n"
+        f"Продукт: {item_label}\n"
+        f"Автовозврат: {'да' if refund_on_fail else 'нет'}\n"
+        f"Ошибка: {str(err)[:300]}"
+    )
+
+    await wait_msg.edit_text(
+        f"Не удалось создать заказ ({err})."
+        f"{refund_note}\n"
+        "Если проблема повторится — напишите @VarVar1911, мы всё быстро решим!",
+        reply_markup=restart_kb(),
+    )
+
+
+async def fulfill_order(
+    message: Message,
+    key: str,
+    survey_text: str,
+    story_count: int = 1,
+    refund_on_fail: bool = False,
+):
     user_id = message.from_user.id if message.from_user else 0
     username = message.from_user.username if message.from_user else ""
 
@@ -1250,12 +1369,12 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
         if story_count == 1:
             wait_msg = await message.answer(
                 "✨ Пишу персональную сказку...\n"
-                "В зависимости от нагрузки это может занять до 1 минуты."
+                "Можно свернуть Telegram — готовая сказка сама придёт сюда."
             )
         else:
             wait_msg = await message.answer(
                 "✨ Пишу сборник из 3 разных сказок (1 из 3)...\n"
-                "В зависимости от нагрузки это может занять 1–2 минуты."
+                "Можно свернуть Telegram — готовые сказки сами придут сюда."
             )
 
         try:
@@ -1267,45 +1386,54 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                         "Пожалуйста, подождите немного."
                     )
 
-                story = await generate_story(survey_text, story_index=i, used_titles=used_titles)
+                story = await with_retry(
+                    lambda idx=i, ut=list(used_titles): generate_story(survey_text, story_index=idx, used_titles=ut),
+                    retries=1,
+                    delay_sec=4.0,
+                )
                 first_line = story.splitlines()[0].strip() if story else ""
                 if first_line:
                     used_titles.append(first_line)
 
                 prefix = f"📖 Сказка {i + 1} из {story_count}\n\n" if story_count > 1 else ""
-                markup = main_menu() if i == story_count - 1 else None
-                await message.answer(prefix + story, reply_markup=markup)
+                chunks = split_text_chunks(prefix + story)
+                for c_idx, chunk in enumerate(chunks):
+                    is_very_last = (i == story_count - 1) and (c_idx == len(chunks) - 1)
+                    await message.answer(chunk, reply_markup=after_order_kb() if is_very_last else None)
 
             await wait_msg.delete()
             log_history(user_id, username, "Выдан заказ", f"Текстовая сказка x{story_count}", 0, "Генерация", "Готово")
         except Exception as e:
-            logging.exception("Story generation failed")
-            log_history(user_id, username, "Ошибка генерации", f"Текстовая сказка x{story_count}", 0, "Генерация", str(e)[:120])
-            await wait_msg.edit_text(
-                f"Не удалось создать сказку ({e}).\n"
-                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
-                reply_markup=restart_kb(),
+            await _handle_generation_error(
+                wait_msg, user_id, username, key,
+                f"Текстовая сказка x{story_count}", e,
+                story_count=story_count, refund_on_fail=refund_on_fail,
             )
         return
 
     if key == "audio":
         wait_msg = await message.answer(
-            "✨ Пишу уютную сказку перед сном (шаг 1 из 2)...\n"
-            "В зависимости от нагрузки это может занять до 1–2 минут."
+            "✨ Пишу уютную сказку перед сном на 5–6 минут (шаг 1 из 2)...\n"
+            "Можно свернуть Telegram — готовая сказка сама придёт сюда."
         )
         try:
-            story = await generate_story(survey_text, for_audio=True)
+            story = await with_retry(
+                lambda: generate_story(survey_text, for_audio=True),
+                retries=1,
+                delay_sec=4.0,
+            )
             first_line = story.splitlines()[0].strip() if story else "Персональная сказка"
 
             await wait_msg.edit_text(
                 "🎧 Озвучиваю сказку мягким голосом (шаг 2 из 2)...\n"
                 "Пожалуйста, подождите немного."
             )
-            audio_bytes = await generate_audio(story)
+            audio_bytes = await with_retry(
+                lambda: generate_audio(story),
+                retries=1,
+                delay_sec=5.0,
+            )
             audio_file = BufferedInputFile(audio_bytes, filename="mini_hero_story.mp3")
-
-            story_id = uuid.uuid4().hex[:8]
-            AUDIO_TEXTS[story_id] = story
 
             await wait_msg.delete()
             await message.answer_audio(
@@ -1313,30 +1441,38 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 title=first_line,
                 performer="Твой мини-герой",
                 caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
-                reply_markup=audio_result_kb(story_id),
             )
+
+            # Отправляем текст сразу следом, чтобы он остался в чате навсегда
+            text_chunks = split_text_chunks(story)
+            for idx, chunk in enumerate(text_chunks):
+                is_last = idx == len(text_chunks) - 1
+                await message.answer(chunk, reply_markup=after_order_kb() if is_last else None)
+
             log_history(user_id, username, "Выдан заказ", "Аудиосказка", 0, "Генерация", "Готово")
         except Exception as e:
-            logging.exception("Audio story generation failed")
-            log_history(user_id, username, "Ошибка генерации", "Аудиосказка", 0, "Генерация", str(e)[:120])
-            await wait_msg.edit_text(
-                f"Не удалось создать аудиосказку ({e}).\n"
-                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
-                reply_markup=restart_kb(),
+            await _handle_generation_error(
+                wait_msg, user_id, username, key,
+                "Аудиосказка", e,
+                story_count=1, refund_on_fail=refund_on_fail,
             )
         return
 
     if key == "coloring":
         wait_msg = await message.answer(
             f"🖍 Придумываю {COLORING_PAGES_COUNT} разных сюжета для раскраски...\n"
-            "Это займёт примерно 1 минуту. Пожалуйста, не закрывайте бота."
+            "Можно свернуть Telegram — готовый файл сам придёт сюда."
         )
         try:
-            plan = await generate_coloring_plan(survey_text, pages_count=COLORING_PAGES_COUNT)
+            plan = await with_retry(
+                lambda: generate_coloring_plan(survey_text, pages_count=COLORING_PAGES_COUNT),
+                retries=1,
+                delay_sec=4.0,
+            )
             child_name = (plan.get("child_name") or "нашего героя").strip()
             hero_en = plan.get(
                 "hero_description_en",
-                "a cute young boy with a round face, short hair, plain t-shirt and jeans",
+                "a cute young boy with a round face, short hair, no glasses, plain t-shirt and jeans",
             )
             scenes = (plan.get("scenes") or [])[:COLORING_PAGES_COUNT]
             if not scenes:
@@ -1352,15 +1488,20 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 coloring_prompt = (
                     "High-quality vertical portrait printable coloring book page, black and white ink line art ONLY, "
                     "filling the entire vertical page composition nicely. Pure white background, clean crisp black outlines, "
-                    "expressive friendly face with clear eyes, pupils, eyebrows, nose and smile, anatomically correct arms and hands with 5 fingers, "
+                    "expressive friendly faces with clear eyes, round pupils, eyebrows, nose and smile, anatomically correct arms and hands with 5 fingers, "
                     "nice bold lines with medium detail suitable for coloring with pencils or markers. "
-                    "If dinosaurs or animals appear, draw cute friendly eyes with clear black pupils and white highlight dots (never blank or creepy eyes). "
-                    "If a soccer ball/football appears, draw a clean round ball with accurate pentagon and hexagon panels (white uncolored outlines only). "
+                    "All creatures must have cute friendly eyes with clear pupils and highlight dots (never blank or creepy eyes). "
+                    "All objects must have clean accurate symmetrical geometry (white uncolored outlines only). "
+                    "Draw ONLY the objects and characters explicitly described in the scene — no random extra items. "
                     "NO colors, NO shading, NO gray fills, NO hatching, NO text, NO letters, NO numbers. "
                     f"MAIN CHARACTER (STRICTLY keep the exact same gender, age, hairstyle and clothes on every page): {hero_en}. "
                     f"SCENE: {scene_en}."
                 )
-                art_raw = await generate_image_bytes(coloring_prompt)
+                art_raw = await with_retry(
+                    lambda p=coloring_prompt: generate_image_bytes(p),
+                    retries=1,
+                    delay_sec=4.0,
+                )
                 page_img = build_coloring_page_image(
                     art_raw,
                     child_name=child_name,
@@ -1392,31 +1533,33 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             await message.answer_document(
                 document=BufferedInputFile(pdf_bytes, filename="mini_hero_coloring_A4.pdf"),
                 caption=f"🖨 Готово! Ваша раскраска ({total} листа A4) — можно сразу отправлять на печать.",
-                reply_markup=main_menu(),
+                reply_markup=after_order_kb(),
             )
             log_history(user_id, username, "Выдан заказ", f"Раскраска ({total} листа)", 0, "Генерация", "Готово")
         except Exception as e:
-            logging.exception("Coloring generation failed")
-            log_history(user_id, username, "Ошибка генерации", "Раскраска", 0, "Генерация", str(e)[:120])
-            await wait_msg.edit_text(
-                f"Не удалось создать раскраску ({e}).\n"
-                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
-                reply_markup=restart_kb(),
+            await _handle_generation_error(
+                wait_msg, user_id, username, key,
+                "Раскраска", e,
+                story_count=1, refund_on_fail=refund_on_fail,
             )
         return
 
     if key in ("gift", "motiv"):
         wait_msg = await message.answer(
             "🎨 Пишу сценарий полноценного комикса...\n"
-            "Это займёт примерно 1–3 минуты. Пожалуйста, не закрывайте бота."
+            "Это займёт 1–3 минуты. Можно свернуть Telegram — готовый журнал сам придёт сюда."
         )
         try:
-            script = await generate_comic_script(survey_text, mode=key)
+            script = await with_retry(
+                lambda: generate_comic_script(survey_text, mode=key),
+                retries=1,
+                delay_sec=4.0,
+            )
             comic_title = script.get("title", "Твой мини-герой")
             subtitle = script.get("subtitle", "Персональная история • Выпуск №1")
             hero_en = script.get(
                 "hero_description_en",
-                "a young child with cute round face, small child stature, wearing a solid blue hoodie with one simple white star, dark jeans, and white sneakers",
+                "a young child with cute round face, small child stature, no glasses, wearing a solid blue hoodie with one simple white star, dark jeans, and white sneakers",
             )
             secondary_chars = script.get("secondary_characters") or {}
             key_props_en = script.get("key_props_en") or ""
@@ -1439,7 +1582,11 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 f"CHARACTERS AND PROPS: {chars_block}. "
                 f"SCENE: {script.get('cover_prompt_en', '')}.{no_text_suffix}"
             )
-            cover_raw = await generate_image_bytes(cover_prompt)
+            cover_raw = await with_retry(
+                lambda: generate_image_bytes(cover_prompt),
+                retries=1,
+                delay_sec=4.0,
+            )
             cover_img = build_cover_image(cover_raw, comic_title, subtitle)
 
             page_imgs: list[Image.Image] = []
@@ -1474,7 +1621,11 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                     + no_text_suffix
                 )
 
-                page_raw = await generate_image_bytes(grid_prompt)
+                page_raw = await with_retry(
+                    lambda gp=grid_prompt: generate_image_bytes(gp),
+                    retries=1,
+                    delay_sec=4.0,
+                )
                 page_img = build_grid_page_image(
                     page_raw,
                     chapter_title=chapter_title,
@@ -1509,17 +1660,15 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             await message.answer_document(
                 document=BufferedInputFile(pdf_bytes, filename="mini_hero_comic_A4.pdf"),
                 caption=f"📄 Ваш готовый комикс ({len(page_imgs)} стр. + обложка) в формате A4!",
-                reply_markup=main_menu(),
+                reply_markup=after_order_kb(),
             )
             comic_kind = "Комикс в подарок" if key == "gift" else "Комикс «Мотивация»"
             log_history(user_id, username, "Выдан заказ", f"{comic_kind} ({len(page_imgs)} стр.)", 0, "Генерация", "Готово")
         except Exception as e:
-            logging.exception("Comic generation failed")
-            log_history(user_id, username, "Ошибка генерации", f"Комикс ({key})", 0, "Генерация", str(e)[:120])
-            await wait_msg.edit_text(
-                f"Не удалось создать комикс ({e}).\n"
-                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
-                reply_markup=restart_kb(),
+            await _handle_generation_error(
+                wait_msg, user_id, username, key,
+                f"Комикс ({key})", e,
+                story_count=1, refund_on_fail=refund_on_fail,
             )
         return
 
@@ -1557,6 +1706,55 @@ async def back_main(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "leave_review")
+async def leave_review_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(ReviewState.waiting_review)
+    await callback.message.answer(
+        "⭐ Напишите пару слов о том, как вам и ребёнку понравился заказ!\n"
+        "Можно приложить фото распечатанной страницы (необязательно).",
+        reply_markup=restart_kb(),
+    )
+    await callback.answer()
+
+
+@dp.message(ReviewState.waiting_review)
+async def got_review(message: Message, state: FSMContext):
+    user_id = message.from_user.id if message.from_user else 0
+    username = message.from_user.username if message.from_user else ""
+    review_text = (message.text or message.caption or "").strip()
+
+    if not review_text and not message.photo:
+        await message.answer(
+            "Пожалуйста, отправьте отзыв текстом (можно с фото).",
+            reply_markup=restart_kb(),
+        )
+        return
+
+    await state.clear()
+    log_history(user_id, username, "Отзыв", (review_text or "Фото-отзыв")[:120], 0, "Отзыв", "Получен")
+
+    header = (
+        f"⭐ Новый отзыв!\n"
+        f"От: {user_id} (@{username or 'без_юзернейма'})\n\n"
+    )
+    if message.photo:
+        try:
+            await bot.send_photo(
+                ADMIN_CHAT_ID,
+                photo=message.photo[-1].file_id,
+                caption=(header + review_text)[:1000],
+            )
+        except Exception as e:
+            logging.warning("Не удалось переслать фото-отзыв админу: %s", e)
+    else:
+        await notify_admin(header + review_text)
+
+    await message.answer(
+        "Спасибо большое за отзыв! Нам очень приятно ✨",
+        reply_markup=main_menu(),
+    )
+
+
 @dp.callback_query(F.data == "pick:info")
 async def pick_info(callback: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -1566,7 +1764,7 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
         "в фирменном иллюстрированном стиле, где главным героем становится ваш ребёнок.\n\n"
         "⏳ Время ожидания: обычно сказка создаётся за 15–60 секунд, "
         "раскраска (4 листа A4) — около 1 минуты, "
-        "а полноценный комикс (обложка + 4–6 страниц) — за 1–3 минуты.\n\n"
+        "а полноценный комикс (обложка + 5–6 страниц) — за 1–3 минуты.\n\n"
         "💬 Вопросы и поддержка: Александр @VarVar1911\n"
         f"📄 {offer_line()}",
         reply_markup=restart_kb(),
@@ -1607,7 +1805,6 @@ async def buy_pack(callback: CallbackQuery):
     user_id = callback.from_user.id
     username = callback.from_user.username or ""
 
-    # Тестовый режим (пока PAYMENT_PROVIDER_TOKEN не задан)
     if not PAYMENT_PROVIDER_TOKEN:
         add_balance(user_id, username=username, **pack["credits"])
         log_history(user_id, username, "Начисление абонемента", pack["title"], pack["price_rub"], "Тестовый режим", "Зачислено")
@@ -1705,57 +1902,50 @@ async def pick_product(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("show_text:"))
-async def show_audio_text(callback: CallbackQuery):
-    story_id = callback.data.split(":", 1)[1]
-    story = AUDIO_TEXTS.get(story_id)
-    if not story:
-        await callback.answer(
-            "Текст больше не хранится в памяти (бот перезапускался).",
-            show_alert=True,
+@dp.message(OrderState.waiting_survey)
+async def got_survey(message: Message, state: FSMContext):
+    # Проверка, что прислан именно текст и он не слишком короткий
+    if not message.text or len(message.text.strip()) < MIN_SURVEY_LENGTH:
+        await message.answer(
+            "Пожалуйста, отправьте анкету **текстом** (одним сообщением, не фото и не голосовое) "
+            "и чуть подробнее — хотя бы несколько строк по пунктам выше.",
+            reply_markup=restart_kb(),
+            parse_mode="Markdown",
         )
         return
 
-    await callback.message.answer(story, reply_markup=main_menu())
-    await callback.answer()
-
-
-@dp.message(OrderState.waiting_survey)
-async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("product_key")
     product_title = data.get("product_title", "Заказ")
     story_count = data.get("story_count", 1) or 1
-    survey_text = message.text or ""
+    survey_text = message.text.strip()
     await state.clear()
 
     user_id = message.from_user.id
     username = message.from_user.username or ""
 
     # 1. Проверяем баланс абонемента и списываем автоматически, если хватает
-    if key in ("gift", "motiv"):
-        credit_key, credit_amount, credit_label = "comics", 1, "1 комикс"
-    elif key == "coloring":
-        credit_key, credit_amount, credit_label = "coloring", 1, "1 раскраска"
-    elif key == "audio":
-        credit_key, credit_amount, credit_label = "audio", 1, "1 аудиосказка"
-    else:
-        credit_key, credit_amount, credit_label = "story", story_count, f"{story_count} сказ."
-
+    credit_key, credit_amount, credit_label = credit_info_for_order(key, story_count=story_count)
     if spend_balance(user_id, credit_key, credit_amount, username=username):
         bal = get_balance(user_id)
         log_history(user_id, username, "Списание с абонемента", product_title, 0, "Абонемент", "Списано")
+        await notify_admin(
+            f"🎟 Списание с абонемента\n"
+            f"Клиент: {user_id} (@{username or 'без_юзернейма'})\n"
+            f"Заказ: {product_title} ({credit_label})\n"
+            f"Остаток ({credit_key}): {bal[credit_key]} шт."
+        )
         await message.answer(
             f"🎟 Списано с вашего абонемента: {credit_label}\n"
             f"Осталось на балансе: {bal[credit_key]} шт."
         )
-        await fulfill_order(message, key, survey_text, story_count=story_count)
+        await fulfill_order(message, key, survey_text, story_count=story_count, refund_on_fail=True)
         return
 
     # 2. Если баланса нет и токен ЮKassa не задан — запускаем генерацию в тестовом режиме
     if not PAYMENT_PROVIDER_TOKEN:
         log_history(user_id, username, "Новый заказ", product_title, 0, "Тестовый режим", "В работе")
-        await fulfill_order(message, key, survey_text, story_count=story_count)
+        await fulfill_order(message, key, survey_text, story_count=story_count, refund_on_fail=False)
         return
 
     # 3. Автоматическая оплата через Telegram Payments (ЮKassa)
@@ -1802,6 +1992,11 @@ async def process_successful_payment(message: Message):
 
     if not order:
         log_history(user_id, username, "Оплата без заказа", order_id, 0, "ЮKassa", "Проверить вручную")
+        await notify_admin(
+            f"⚠️ Оплата без найденного заказа!\n"
+            f"Клиент: {user_id} (@{username or 'без_юзернейма'})\n"
+            f"order_id: {order_id}"
+        )
         await message.answer(
             "Оплата получена, но данные заказа не найдены. "
             "Пожалуйста, напишите @VarVar1911 — мы сразу всё проверим и выполним!",
@@ -1816,6 +2011,11 @@ async def process_successful_payment(message: Message):
             target_uname = order.get("username", username)
             add_balance(target_uid, username=target_uname, **pack["credits"])
             log_history(target_uid, target_uname, "Покупка абонемента", pack["title"], pack["price_rub"], "ЮKassa", "Оплачено")
+            await notify_admin(
+                f"💰 Покупка абонемента!\n"
+                f"Клиент: {target_uid} (@{target_uname or 'без_юзернейма'})\n"
+                f"Пакет: {pack['title']} — {pack['price_rub']} ₽"
+            )
             bal = get_balance(target_uid)
             await message.answer(
                 f"✅ Оплата прошла! Пакет «{pack['title']}» зачислен на ваш баланс.\n\n"
@@ -1826,20 +2026,28 @@ async def process_successful_payment(message: Message):
             )
             return
 
+    price_rub = order.get("price_rub", 0)
+    product_title = order.get("product_title", order.get("key", "Заказ"))
     log_history(
         user_id,
         username,
         "Оплата заказа",
-        order.get("product_title", order.get("key", "Заказ")),
-        order.get("price_rub", 0),
+        product_title,
+        price_rub,
         "ЮKassa",
         "Оплачено",
+    )
+    await notify_admin(
+        f"💰 Новая оплата заказа!\n"
+        f"Клиент: {user_id} (@{username or 'без_юзернейма'})\n"
+        f"Заказ: {product_title} — {price_rub} ₽"
     )
     await fulfill_order(
         message,
         key=order["key"],
         survey_text=order["survey_text"],
         story_count=order.get("story_count", 1),
+        refund_on_fail=True,
     )
 
 
