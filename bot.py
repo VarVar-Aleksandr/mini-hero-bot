@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import textwrap
 import uuid
 
@@ -31,6 +32,7 @@ logging.basicConfig(level=logging.INFO)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PROXYAPI_KEY = os.getenv("PROXYAPI_KEY")
 PAYMENT_PROVIDER_TOKEN = os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip()
+DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
@@ -62,6 +64,28 @@ PRODUCT_PRICES_RUB = {
     "coloring": 129,
 }
 
+# Пакеты абонементов (автоматическое зачисление и списание с баланса)
+SUBSCRIPTION_PACKS = {
+    "pack_3comics": {
+        "title": "3 комикса",
+        "price_rub": 990,
+        "desc": "3 любых комикса (подарок или мотивация)",
+        "credits": {"comics": 3, "coloring": 0, "audio": 0, "story": 0},
+    },
+    "pack_big": {
+        "title": "Большой запас",
+        "price_rub": 1490,
+        "desc": "5 комиксов + 1 аудиосказка",
+        "credits": {"comics": 5, "coloring": 0, "audio": 1, "story": 0},
+    },
+    "pack_all": {
+        "title": "Всё включено",
+        "price_rub": 1890,
+        "desc": "3 комикса + 3 раскраски + 2 аудиосказки + 3 текстовые сказки",
+        "credits": {"comics": 3, "coloring": 3, "audio": 2, "story": 3},
+    },
+}
+
 # Количество листов в персональной раскраске
 COLORING_PAGES_COUNT = 4
 
@@ -75,14 +99,115 @@ OFFER_URL = "https://telegra.ph/Publichnaya-oferta-servisa-Tvoj-mini-geroj-12-28
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# Временное хранилище данных для оплаты и аудиосказок
+# Временное хранилище текстов аудиосказок (для кнопки «Показать текст»)
 AUDIO_TEXTS: dict[str, str] = {}
-PENDING_ORDERS: dict[str, dict] = {}
 
 _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _RESOLVED_FONT_BOLD: str | None = None
 _RESOLVED_FONT_REG: str | None = None
 
+
+# ==================== БАЗА ДАННЫХ (SQLite) ====================
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS balances (
+                user_id INTEGER PRIMARY KEY,
+                comics INTEGER NOT NULL DEFAULT 0,
+                coloring INTEGER NOT NULL DEFAULT 0,
+                audio INTEGER NOT NULL DEFAULT 0,
+                story INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_orders (
+                order_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def get_balance(user_id: int) -> dict[str, int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT comics, coloring, audio, story FROM balances WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return {"comics": 0, "coloring": 0, "audio": 0, "story": 0}
+    return {"comics": row[0], "coloring": row[1], "audio": row[2], "story": row[3]}
+
+
+def add_balance(user_id: int, comics: int = 0, coloring: int = 0, audio: int = 0, story: int = 0):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO balances (user_id, comics, coloring, audio, story)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                comics = comics + excluded.comics,
+                coloring = coloring + excluded.coloring,
+                audio = audio + excluded.audio,
+                story = story + excluded.story
+            """,
+            (user_id, comics, coloring, audio, story),
+        )
+        conn.commit()
+
+
+def spend_balance(user_id: int, item_type: str, amount: int = 1) -> bool:
+    if item_type not in ("comics", "coloring", "audio", "story"):
+        return False
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            f"UPDATE balances SET {item_type} = {item_type} - ? WHERE user_id = ? AND {item_type} >= ?",
+            (amount, user_id, amount),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def save_pending_order(order_id: str, data: dict):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_orders (order_id, payload_json) VALUES (?, ?)",
+            (order_id, json.dumps(data, ensure_ascii=False)),
+        )
+        conn.commit()
+
+
+def pop_pending_order(order_id: str) -> dict | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM pending_orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute("DELETE FROM pending_orders WHERE order_id = ?", (order_id,))
+        conn.commit()
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+def format_balance_text(bal: dict[str, int]) -> str:
+    return (
+        f"• Комиксов: {bal['comics']}\n"
+        f"• Раскрасок: {bal['coloring']}\n"
+        f"• Аудиосказок: {bal['audio']}\n"
+        f"• Текстовых сказок: {bal['story']}"
+    )
+
+
+# ==================== ШРИФТЫ ====================
 
 def _find_font_path(bold: bool = True) -> str | None:
     global _RESOLVED_FONT_BOLD, _RESOLVED_FONT_REG
@@ -162,6 +287,8 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return font
 
 
+# ==================== СОСТОЯНИЯ И МЕНЮ ====================
+
 class OrderState(StatesGroup):
     waiting_survey = State()
 
@@ -223,6 +350,19 @@ def main_menu() -> InlineKeyboardMarkup:
     )
 
 
+def club_menu() -> InlineKeyboardMarkup:
+    rows = []
+    for pack_id, pack in SUBSCRIPTION_PACKS.items():
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🎟 {pack['title']} — {pack['price_rub']} ₽",
+                callback_data=f"buy_pack:{pack_id}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -249,6 +389,8 @@ def story_tariff_menu() -> InlineKeyboardMarkup:
         ]
     )
 
+
+# ==================== ГЕНЕРАЦИЯ КОНТЕНТА ====================
 
 async def generate_story(
     survey_text: str,
@@ -530,6 +672,8 @@ def format_all_characters_block(hero_en: str, secondary_chars: dict, key_props_e
     return " | ".join(parts)
 
 
+# ==================== СБОРКА ИЗОБРАЖЕНИЙ И PDF ====================
+
 def build_coloring_page_image(
     art_bytes: bytes,
     child_name: str,
@@ -540,21 +684,18 @@ def build_coloring_page_image(
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
 
-    # Тонкая персональная строка сверху (не тратит лишнюю краску при печати)
     header_font = load_font(24, bold=False)
     header_text = f"Раскраска для: {child_name}  •  Лист {page_num} из {total_pages}  •  {BOT_USERNAME}"
     hb = draw.textbbox((0, 0), header_text, font=header_font)
     hw = hb[2] - hb[0]
     draw.text(((W - hw) // 2, 34), header_text, font=header_font, fill=(100, 100, 110))
 
-    # Лёгкая рамка листа для аккуратной печати на A4
     box_x1, box_y1 = 56, 82
     box_x2, box_y2 = W - 56, H - 56
     art_w = box_x2 - box_x1
     art_h = box_y2 - box_y1
 
     art = Image.open(io.BytesIO(art_bytes)).convert("L")
-    # Повышаем контраст до чистого белого фона и чёткого чёрного контура
     art = art.point(lambda p: 255 if p > 205 else (0 if p < 120 else p))
     art_fit = ImageOps.pad(
         art.convert("RGB"),
@@ -804,7 +945,6 @@ def build_grid_page_image(
     canvas.paste(art_fit, (art_x1, art_y1))
     draw.rectangle([art_x1, art_y1, art_x2, art_y2], outline=(24, 24, 32), width=6)
 
-    # Координаты 5 кадров внутри сетки 1+4 (34% верх + 66% низ 2x2)
     top_h = int(art_h * 0.34)
     mid_y = art_y1 + top_h
     low_h = (art_y2 - mid_y) // 2
@@ -867,6 +1007,8 @@ def build_pdf_bytes(images: list[Image.Image]) -> bytes:
     )
     return buf.getvalue()
 
+
+# ==================== ВЫПОЛНЕНИЕ ЗАКАЗА ====================
 
 async def fulfill_order(message: Message, key: str, survey_text: str, story_count: int = 1):
     if key == "story":
@@ -1046,7 +1188,6 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 raise RuntimeError("Сценарий не содержит страниц для генерации")
             total_pages = len(pages_data)
 
-            # 1. Цельная обложка (без коллажа и панелей)
             await wait_msg.edit_text(f"🎨 Рисую обложку (0/{total_pages} страниц готово)...")
             cover_prompt = (
                 "ONE single full-bleed vertical book cover illustration, NOT a comic page, "
@@ -1058,7 +1199,6 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             cover_raw = await generate_image_bytes(cover_prompt)
             cover_img = build_cover_image(cover_raw, comic_title, subtitle)
 
-            # 2. Страницы комикса целиком (1+4 одним запросом на лист)
             page_imgs: list[Image.Image] = []
             for p_idx, page_obj in enumerate(pages_data, start=1):
                 await wait_msg.edit_text(
@@ -1138,6 +1278,8 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
         return
 
 
+# ==================== ОБРАБОТЧИКИ ====================
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -1189,10 +1331,61 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "pick:club")
 async def pick_club(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.answer(
-        "🎟 Абонементы — это пакеты историй и комиксов без автосписаний.\n"
-        "Для оформления напишите Александру @VarVar1911.",
-        reply_markup=restart_kb(),
+    bal = get_balance(callback.from_user.id)
+    text = (
+        "🎟 Абонементы — выгодные пакеты без автосписаний!\n"
+        "Купленные единицы хранятся на вашем балансе и списываются автоматически при заказе.\n\n"
+        "📊 Ваш текущий баланс:\n"
+        f"{format_balance_text(bal)}\n\n"
+        "Доступные пакеты:\n"
+        "• «3 комикса» — 990 ₽\n"
+        "  3 любых комикса (вместо 1 197 ₽)\n"
+        "• «Большой запас» — 1 490 ₽\n"
+        "  5 комиксов + 1 аудиосказка (вместо 2 194 ₽)\n"
+        "• «Всё включено» — 1 890 ₽\n"
+        "  3 комикса + 3 раскраски + 2 аудиосказки + 3 текстовые сказки (вместо 2 281 ₽)\n\n"
+        "Выберите пакет ниже:"
+    )
+    await callback.message.answer(text, reply_markup=club_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("buy_pack:"))
+async def buy_pack(callback: CallbackQuery):
+    pack_id = callback.data.split(":", 1)[1]
+    pack = SUBSCRIPTION_PACKS.get(pack_id)
+    if not pack:
+        await callback.answer("Пакет не найден.", show_alert=True)
+        return
+
+    # Тестовый режим (пока PAYMENT_PROVIDER_TOKEN не задан)
+    if not PAYMENT_PROVIDER_TOKEN:
+        add_balance(callback.from_user.id, **pack["credits"])
+        bal = get_balance(callback.from_user.id)
+        await callback.message.answer(
+            f"✅ [Тестовый режим] Пакет «{pack['title']}» зачислен!\n\n"
+            "📊 Ваш обновлённый баланс:\n"
+            f"{format_balance_text(bal)}",
+            reply_markup=main_menu(),
+        )
+        await callback.answer()
+        return
+
+    order_id = uuid.uuid4().hex[:12]
+    save_pending_order(order_id, {
+        "type": "pack",
+        "pack_id": pack_id,
+        "user_id": callback.from_user.id,
+    })
+
+    await callback.message.answer_invoice(
+        title=f"Абонемент: {pack['title']}"[:32],
+        description=pack["desc"],
+        payload=order_id,
+        provider_token=PAYMENT_PROVIDER_TOKEN,
+        currency="RUB",
+        prices=[LabeledPrice(label=pack["title"][:32], amount=pack["price_rub"] * 100)],
+        start_parameter=f"pack_{order_id}",
     )
     await callback.answer()
 
@@ -1272,24 +1465,44 @@ async def got_survey(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("product_key")
     product_title = data.get("product_title", "Заказ")
-    story_count = data.get("story_count", 1)
+    story_count = data.get("story_count", 1) or 1
     survey_text = message.text or ""
     await state.clear()
 
-    # Если токен ЮKassa / Telegram Payments не задан — сразу запускаем генерацию (режим тестирования)
+    # 1. Проверяем баланс абонемента и списываем автоматически, если хватает
+    if key in ("gift", "motiv"):
+        credit_key, credit_amount, credit_label = "comics", 1, "1 комикс"
+    elif key == "coloring":
+        credit_key, credit_amount, credit_label = "coloring", 1, "1 раскраска"
+    elif key == "audio":
+        credit_key, credit_amount, credit_label = "audio", 1, "1 аудиосказка"
+    else:
+        credit_key, credit_amount, credit_label = "story", story_count, f"{story_count} сказ."
+
+    if spend_balance(message.from_user.id, credit_key, credit_amount):
+        bal = get_balance(message.from_user.id)
+        await message.answer(
+            f"🎟 Списано с вашего абонемента: {credit_label}\n"
+            f"Осталось на балансе: {bal[credit_key]} шт."
+        )
+        await fulfill_order(message, key, survey_text, story_count=story_count)
+        return
+
+    # 2. Если баланса нет и токен ЮKassa не задан — запускаем генерацию в тестовом режиме
     if not PAYMENT_PROVIDER_TOKEN:
         await fulfill_order(message, key, survey_text, story_count=story_count)
         return
 
-    # Режим автоматической оплаты через Telegram Payments (ЮKassa)
+    # 3. Автоматическая оплата через Telegram Payments (ЮKassa)
     price_key = "story_1" if (key == "story" and story_count == 1) else ("story_3" if key == "story" else key)
     price_rub = PRODUCT_PRICES_RUB.get(price_key, 399)
     order_id = uuid.uuid4().hex[:12]
-    PENDING_ORDERS[order_id] = {
+    save_pending_order(order_id, {
+        "type": "order",
         "key": key,
         "survey_text": survey_text,
         "story_count": story_count,
-    }
+    })
 
     await message.answer_invoice(
         title=product_title[:32],
@@ -1310,14 +1523,29 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: Message):
     order_id = message.successful_payment.invoice_payload
-    order = PENDING_ORDERS.pop(order_id, None)
+    order = pop_pending_order(order_id)
     if not order:
         await message.answer(
-            "Оплата получена, но данные анкеты потерялись (бот перезапускался). "
-            "Пожалуйста, напишите @VarVar1911 — мы сразу выполним ваш заказ!",
+            "Оплата получена, но данные заказа не найдены. "
+            "Пожалуйста, напишите @VarVar1911 — мы сразу всё проверим и выполним!",
             reply_markup=main_menu(),
         )
         return
+
+    if order.get("type") == "pack":
+        pack = SUBSCRIPTION_PACKS.get(order.get("pack_id"))
+        if pack:
+            user_id = order.get("user_id", message.from_user.id)
+            add_balance(user_id, **pack["credits"])
+            bal = get_balance(user_id)
+            await message.answer(
+                f"✅ Оплата прошла! Пакет «{pack['title']}» зачислен на ваш баланс.\n\n"
+                "📊 Ваш текущий баланс:\n"
+                f"{format_balance_text(bal)}\n\n"
+                "Выбирайте любой формат в меню — единицы спишутся автоматически!",
+                reply_markup=main_menu(),
+            )
+            return
 
     await fulfill_order(
         message,
@@ -1328,6 +1556,7 @@ async def process_successful_payment(message: Message):
 
 
 async def main():
+    init_db()
     _find_font_path(bold=True)
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
