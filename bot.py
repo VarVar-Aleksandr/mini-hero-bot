@@ -491,16 +491,18 @@ async def generate_coloring_plan(survey_text: str, pages_count: int = COLORING_P
 
     system_prompt = (
         f"Ты художник-иллюстратор детских раскрасок проекта «Твой мини-герой». "
-        f"По анкете ребёнка придумай план из РОВНО {pages_count} разных, добрых и понятных сцен "
-        "для персональной детской раскраски в формате СТРОГОГО JSON:\n"
-        "- child_name: имя ребёнка на русском (в именительном падеже, например: «Артём», «Алиса»; "
-        "если имя не указано — «нашего героя»).\n"
-        "- hero_description_en: простое, неизменное описание ребёнка на английском для чёрно-белой раскраски "
-        "(пол, возраст, детские пропорции, простая причёска, простая одежда без мелких узоров и логотипов — без указания цветов).\n"
+        f"По анкете придумай план из РОВНО {pages_count} разных, добрых и насыщенных сцен "
+        "для персональной раскраски в формате СТРОГОГО JSON:\n"
+        "- child_name: имя в именительном падеже (например: «Артём», «Алиса», «Саша»).\n"
+        "- hero_description_en: ЧЁТКОЕ и НЕИЗМЕННОЕ описание главного героя на английском для чёрно-белой раскраски. "
+        "Обязательно явно укажи ПОЛ (boy/girl или man/woman) и возраст из анкеты (если указан), "
+        "короткую/длинную причёску (точно как в анкете, чтобы нельзя было перепутать пол), "
+        "простую одежду без мелких логотипов и без указания цветов.\n"
         f"- scenes: массив РОВНО из {pages_count} объектов, у каждого:\n"
         "    - title_ru: короткое название сцены (2–4 слова на русском).\n"
-        "    - prompt_en: описание одной крупной, весёлой, легко раскрашиваемой сцены на английском "
-        "(ребёнок + любимый питомец/игрушка + тема из анкеты; крупные простые формы, минимум мелких деталей; "
+        "    - prompt_en: описание ОДНОЙ крупной, вертикальной (portrait) сцены на английском во весь лист "
+        "(главный герой крупным планом с выразительным лицом и обеими руками в естественных позах + тема из анкеты; "
+        "достаточно крупных деталей для интересного раскрашивания; "
         "без текста, букв, цифр, логотипов и защищённых персонажей Marvel/DC/Disney).\n"
         "Верни ТОЛЬКО валидный JSON."
     )
@@ -696,12 +698,12 @@ def build_coloring_page_image(
     art_h = box_y2 - box_y1
 
     art = Image.open(io.BytesIO(art_bytes)).convert("L")
-    art = art.point(lambda p: 255 if p > 205 else (0 if p < 120 else p))
-    art_fit = ImageOps.pad(
+    # Мягкий контраст: белый фон остаётся белым, но тонкие линии лица и рук не пропадают
+    art = art.point(lambda p: 255 if p > 235 else (0 if p < 80 else int((p - 80) * 255 / 155)))
+    art_fit = ImageOps.fit(
         art.convert("RGB"),
         (art_w, art_h),
         method=Image.Resampling.LANCZOS,
-        color=(255, 255, 255),
     )
     canvas.paste(art_fit, (box_x1, box_y1))
     draw.rectangle([box_x1, box_y1, box_x2, box_y2], outline=(40, 40, 45), width=4)
@@ -1097,7 +1099,7 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             child_name = (plan.get("child_name") or "нашего героя").strip()
             hero_en = plan.get(
                 "hero_description_en",
-                "a cute young child with a round face, simple hairstyle, plain t-shirt and shorts",
+                "a cute young boy with a round face, short hair, plain t-shirt and jeans",
             )
             scenes = (plan.get("scenes") or [])[:COLORING_PAGES_COUNT]
             if not scenes:
@@ -1111,12 +1113,12 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 )
                 scene_en = (scene.get("prompt_en") or "").strip()
                 coloring_prompt = (
-                    "Printable children's coloring book page, black and white line art ONLY. "
-                    "Pure solid white background, thick clean uniform black ink outlines, "
-                    "large open easy-to-color shapes, joyful simple composition. "
-                    "STRICTLY NO colors, NO shading, NO gray tones, NO hatching, NO shadows, "
-                    "NO gradients, NO filled black areas, NO text, NO letters, NO numbers. "
-                    f"CHARACTER (keep the exact same young child look): {hero_en}. "
+                    "High-quality vertical portrait printable coloring book page, black and white ink line art ONLY, "
+                    "filling the entire vertical page composition nicely. Pure white background, clean crisp black outlines, "
+                    "expressive friendly face with clear eyes, eyebrows, nose and smile, anatomically correct arms and hands with 5 fingers, "
+                    "nice bold lines with medium detail suitable for coloring with pencils or markers. "
+                    "NO colors, NO shading, NO gray fills, NO hatching, NO text, NO letters, NO numbers. "
+                    f"MAIN CHARACTER (STRICTLY keep the exact same gender, age, hairstyle and clothes on every page): {hero_en}. "
                     f"SCENE: {scene_en}."
                 )
                 art_raw = await generate_image_bytes(coloring_prompt)
