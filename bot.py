@@ -59,7 +59,11 @@ PRODUCT_PRICES_RUB = {
     "story_1": 149,
     "story_3": 299,
     "audio": 199,
+    "coloring": 129,
 }
+
+# Количество листов в персональной раскраске
+COLORING_PAGES_COUNT = 4
 
 # Целевой диапазон страниц комикса (не считая обложки)
 MIN_COMIC_PAGES = 4
@@ -185,6 +189,10 @@ PRODUCTS = {
         "title": "🎧 Сказка (аудио)",
         "extra_points": "5. Любимая тема или сюжет сказки",
     },
+    "coloring": {
+        "title": "🖍 Персональная раскраска (4 листа)",
+        "extra_points": "5. Что должно быть на картинках (например: динозавры, космос, принцессы, футбол, машины, волшебный лес)",
+    },
 }
 
 STORY_MODES = [
@@ -205,6 +213,7 @@ def main_menu() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="🎉 Комикс в подарок", callback_data="pick:gift")],
             [InlineKeyboardButton(text="🦸 Комикс «Мотивация»", callback_data="pick:motiv")],
+            [InlineKeyboardButton(text=f"🖍 Раскраска (4 листа) — {PRODUCT_PRICES_RUB['coloring']} ₽", callback_data="pick:coloring")],
             [InlineKeyboardButton(text="📖 Сказка (текст)", callback_data="pick:story")],
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
@@ -332,6 +341,52 @@ async def generate_audio(text: str) -> bytes:
                 logging.error("ProxyAPI ElevenLabs TTS error %s: %s", resp.status, err_text)
                 raise RuntimeError(f"Ошибка озвучки ({resp.status}): {err_text[:200]}")
             return await resp.read()
+
+
+async def generate_coloring_plan(survey_text: str, pages_count: int = COLORING_PAGES_COUNT) -> dict:
+    if not PROXYAPI_KEY:
+        raise ValueError("Не задана переменная PROXYAPI_KEY в настройках Bothost")
+
+    system_prompt = (
+        f"Ты художник-иллюстратор детских раскрасок проекта «Твой мини-герой». "
+        f"По анкете ребёнка придумай план из РОВНО {pages_count} разных, добрых и понятных сцен "
+        "для персональной детской раскраски в формате СТРОГОГО JSON:\n"
+        "- child_name: имя ребёнка на русском (в именительном падеже, например: «Артём», «Алиса»; "
+        "если имя не указано — «нашего героя»).\n"
+        "- hero_description_en: простое, неизменное описание ребёнка на английском для чёрно-белой раскраски "
+        "(пол, возраст, детские пропорции, простая причёска, простая одежда без мелких узоров и логотипов — без указания цветов).\n"
+        f"- scenes: массив РОВНО из {pages_count} объектов, у каждого:\n"
+        "    - title_ru: короткое название сцены (2–4 слова на русском).\n"
+        "    - prompt_en: описание одной крупной, весёлой, легко раскрашиваемой сцены на английском "
+        "(ребёнок + любимый питомец/игрушка + тема из анкеты; крупные простые формы, минимум мелких деталей; "
+        "без текста, букв, цифр, логотипов и защищённых персонажей Marvel/DC/Disney).\n"
+        "Верни ТОЛЬКО валидный JSON."
+    )
+
+    payload = {
+        "model": TEXT_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Анкета ребёнка:\n{survey_text}"},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.7,
+        "max_tokens": 1500,
+    }
+
+    headers = {
+        "Authorization": f"Bearer {PROXYAPI_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(PROXYAPI_URL, headers=headers, json=payload) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                logging.error("ProxyAPI coloring plan error %s: %s", resp.status, data)
+                raise RuntimeError(f"Ошибка плана раскраски ({resp.status})")
+            return json.loads(data["choices"][0]["message"]["content"])
 
 
 async def generate_comic_script(survey_text: str, mode: str) -> dict:
@@ -473,6 +528,44 @@ def format_all_characters_block(hero_en: str, secondary_chars: dict, key_props_e
             f"keep exact same shape, colors and material in every panel): {key_props_en.strip()}"
         )
     return " | ".join(parts)
+
+
+def build_coloring_page_image(
+    art_bytes: bytes,
+    child_name: str,
+    page_num: int,
+    total_pages: int,
+) -> Image.Image:
+    W, H = 1240, 1754
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    # Тонкая персональная строка сверху (не тратит лишнюю краску при печати)
+    header_font = load_font(24, bold=False)
+    header_text = f"Раскраска для: {child_name}  •  Лист {page_num} из {total_pages}  •  {BOT_USERNAME}"
+    hb = draw.textbbox((0, 0), header_text, font=header_font)
+    hw = hb[2] - hb[0]
+    draw.text(((W - hw) // 2, 34), header_text, font=header_font, fill=(100, 100, 110))
+
+    # Лёгкая рамка листа для аккуратной печати на A4
+    box_x1, box_y1 = 56, 82
+    box_x2, box_y2 = W - 56, H - 56
+    art_w = box_x2 - box_x1
+    art_h = box_y2 - box_y1
+
+    art = Image.open(io.BytesIO(art_bytes)).convert("L")
+    # Повышаем контраст до чистого белого фона и чёткого чёрного контура
+    art = art.point(lambda p: 255 if p > 205 else (0 if p < 120 else p))
+    art_fit = ImageOps.pad(
+        art.convert("RGB"),
+        (art_w, art_h),
+        method=Image.Resampling.LANCZOS,
+        color=(255, 255, 255),
+    )
+    canvas.paste(art_fit, (box_x1, box_y1))
+    draw.rectangle([box_x1, box_y1, box_x2, box_y2], outline=(40, 40, 45), width=4)
+
+    return canvas
 
 
 def build_cover_image(cover_bytes: bytes, title: str, subtitle: str) -> Image.Image:
@@ -852,6 +945,81 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             )
         return
 
+    if key == "coloring":
+        wait_msg = await message.answer(
+            f"🖍 Придумываю {COLORING_PAGES_COUNT} разных сюжета для раскраски...\n"
+            "Это займёт примерно 1 минуту. Пожалуйста, не закрывайте бота."
+        )
+        try:
+            plan = await generate_coloring_plan(survey_text, pages_count=COLORING_PAGES_COUNT)
+            child_name = (plan.get("child_name") or "нашего героя").strip()
+            hero_en = plan.get(
+                "hero_description_en",
+                "a cute young child with a round face, simple hairstyle, plain t-shirt and shorts",
+            )
+            scenes = (plan.get("scenes") or [])[:COLORING_PAGES_COUNT]
+            if not scenes:
+                raise RuntimeError("Не удалось составить сцены для раскраски")
+
+            page_imgs: list[Image.Image] = []
+            total = len(scenes)
+            for idx, scene in enumerate(scenes, start=1):
+                await wait_msg.edit_text(
+                    f"🖍 Рисую лист раскраски {idx} из {total}..."
+                )
+                scene_en = (scene.get("prompt_en") or "").strip()
+                coloring_prompt = (
+                    "Printable children's coloring book page, black and white line art ONLY. "
+                    "Pure solid white background, thick clean uniform black ink outlines, "
+                    "large open easy-to-color shapes, joyful simple composition. "
+                    "STRICTLY NO colors, NO shading, NO gray tones, NO hatching, NO shadows, "
+                    "NO gradients, NO filled black areas, NO text, NO letters, NO numbers. "
+                    f"CHARACTER (keep the exact same young child look): {hero_en}. "
+                    f"SCENE: {scene_en}."
+                )
+                art_raw = await generate_image_bytes(coloring_prompt)
+                page_img = build_coloring_page_image(
+                    art_raw,
+                    child_name=child_name,
+                    page_num=idx,
+                    total_pages=total,
+                )
+                page_imgs.append(page_img)
+
+            await wait_msg.edit_text("📄 Собираю PDF A4 для печати...")
+            pdf_bytes = build_pdf_bytes(page_imgs)
+
+            media_group = []
+            for idx, im in enumerate(page_imgs, start=1):
+                jpg_bytes = image_to_jpeg_bytes(im)
+                caption = (
+                    f"🖍 Персональная раскраска для: {child_name} ({total} листа)"
+                    if idx == 1
+                    else None
+                )
+                media_group.append(
+                    InputMediaPhoto(
+                        media=BufferedInputFile(jpg_bytes, filename=f"coloring_{idx}.jpg"),
+                        caption=caption,
+                    )
+                )
+
+            await wait_msg.delete()
+            await message.answer_media_group(media=media_group)
+            await message.answer_document(
+                document=BufferedInputFile(pdf_bytes, filename="mini_hero_coloring_A4.pdf"),
+                caption=f"🖨 Готово! Ваша раскраска ({total} листа A4) — можно сразу отправлять на печать.",
+                reply_markup=main_menu(),
+            )
+        except Exception as e:
+            logging.exception("Coloring generation failed")
+            await wait_msg.edit_text(
+                f"Не удалось создать раскраску ({e}).\n"
+                "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
+                reply_markup=restart_kb(),
+            )
+        return
+
     if key in ("gift", "motiv"):
         wait_msg = await message.answer(
             "🎨 Пишу сценарий полноценного комикса...\n"
@@ -975,7 +1143,7 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "Привет! Я — «Твой мини-герой» ✨\n"
-        "Создаю персональные детские сказки и комиксы по вашей анкете.\n\n"
+        "Создаю персональные детские сказки, раскраски и комиксы по вашей анкете.\n\n"
         "Выберите формат ниже:\n\n"
         f"Продолжая пользоваться ботом, вы соглашаетесь с условиями оферты. {offer_line()}",
         reply_markup=main_menu(),
@@ -1006,9 +1174,10 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
         "ℹ️ О проекте «Твой мини-герой»\n\n"
-        "Мы создаём уникальные персональные сказки, аудиосказки и комиксы "
+        "Мы создаём уникальные персональные сказки, аудиосказки, раскраски и комиксы "
         "в фирменном иллюстрированном стиле, где главным героем становится ваш ребёнок.\n\n"
         "⏳ Время ожидания: обычно сказка создаётся за 15–60 секунд, "
+        "раскраска (4 листа A4) — около 1 минуты, "
         "а полноценный комикс (обложка + 4–6 страниц) — за 1–3 минуты.\n\n"
         "💬 Вопросы и поддержка: Александр @VarVar1911\n"
         f"📄 {offer_line()}",
