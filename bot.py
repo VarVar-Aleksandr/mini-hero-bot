@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime
 import io
 import json
 import logging
@@ -27,12 +28,22 @@ from aiogram.types import (
 )
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+try:
+    import gspread
+    from google.oauth2.service_account import Credentials
+except ImportError:
+    gspread = None
+    Credentials = None
+
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PROXYAPI_KEY = os.getenv("PROXYAPI_KEY")
 PAYMENT_PROVIDER_TOKEN = os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
+GOOGLE_CREDS_JSON = os.getenv("GOOGLE_CREDS_JSON", "").strip()
 
 if not BOT_TOKEN:
     raise ValueError("Не задана переменная окружения BOT_TOKEN")
@@ -48,10 +59,21 @@ IMAGE_MODEL = "recraft/recraft-v4.1-flash-v2"
 
 BOT_USERNAME = "@TvoyMiniHeroBot"
 
+# Названия листов в Google Таблице
+SHEET_BALANCES = "Балансы"
+SHEET_PENDING = "Ожидают оплаты"
+SHEET_HISTORY = "История"
+
 # Единый фирменный стиль комиксов
 FIXED_COMIC_STYLE_EN = (
     "Warm modern children's comic book illustration, cohesive hand-drawn dark ink outlines, "
     "soft vibrant storybook colors, consistent warm lighting and identical character proportions across every panel"
+)
+
+# Дополнительные правила прорисовки сложных деталей (глаза динозавров, панели мяча)
+DETAIL_QUALITY_EN = (
+    "If dinosaurs or animals appear, draw cute expressive friendly eyes with clear round pupils, irises and bright white catchlights (never blank or creepy eyes). "
+    "If a soccer ball/football appears, draw a clean classic round ball with accurate crisp black-and-white pentagon and hexagon panels (never warped or messy patterns)."
 )
 
 # Цены в рублях (активируются автоматически, когда задан PAYMENT_PROVIDER_TOKEN на Bothost)
@@ -106,8 +128,76 @@ _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont
 _RESOLVED_FONT_BOLD: str | None = None
 _RESOLVED_FONT_REG: str | None = None
 
+# Кэш подключённой Google Таблицы
+_GSHEET_BOOK = None
+_WS_BALANCES = None
+_WS_PENDING = None
+_WS_HISTORY = None
 
-# ==================== БАЗА ДАННЫХ (SQLite) ====================
+
+# ==================== GOOGLE SHEETS + SQLite FALLBACK ====================
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe_int(val) -> int:
+    try:
+        return int(str(val).strip())
+    except Exception:
+        return 0
+
+
+def init_gsheets() -> bool:
+    global _GSHEET_BOOK, _WS_BALANCES, _WS_PENDING, _WS_HISTORY
+
+    if not GOOGLE_SHEETS_ID or not GOOGLE_CREDS_JSON:
+        logging.warning("GOOGLE_SHEETS_ID или GOOGLE_CREDS_JSON не заданы — работаю через SQLite.")
+        return False
+
+    if gspread is None or Credentials is None:
+        logging.warning("Библиотеки gspread/google-auth не установлены — работаю через SQLite.")
+        return False
+
+    try:
+        creds_dict = json.loads(GOOGLE_CREDS_JSON)
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
+        creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+        client = gspread.authorize(creds)
+        book = client.open_by_key(GOOGLE_SHEETS_ID)
+
+        _WS_BALANCES = book.worksheet(SHEET_BALANCES)
+        _WS_PENDING = book.worksheet(SHEET_PENDING)
+        _WS_HISTORY = book.worksheet(SHEET_HISTORY)
+        _GSHEET_BOOK = book
+        logging.info("Успешно подключена Google Таблица: %s", book.title)
+        return True
+    except Exception as e:
+        logging.exception("Ошибка подключения к Google Таблице (%s). Перехожу на SQLite.", e)
+        _GSHEET_BOOK = None
+        _WS_BALANCES = None
+        _WS_PENDING = None
+        _WS_HISTORY = None
+        return False
+
+
+def _sheets_ready() -> bool:
+    return _WS_BALANCES is not None and _WS_PENDING is not None and _WS_HISTORY is not None
+
+
+def _find_balance_row(user_id: int) -> tuple[int | None, list[str] | None]:
+    if not _sheets_ready():
+        return None, None
+    rows = _WS_BALANCES.get_all_values()
+    uid_str = str(user_id)
+    for idx, row in enumerate(rows[1:], start=2):
+        if row and str(row[0]).strip() == uid_str:
+            return idx, row
+    return None, None
+
 
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -131,9 +221,54 @@ def init_db():
             """
         )
         conn.commit()
+    init_gsheets()
+
+
+def log_history(
+    user_id: int,
+    username: str,
+    action: str,
+    item: str,
+    amount_rub: int | str = 0,
+    payment_method: str = "",
+    status: str = "OK",
+):
+    if not _sheets_ready():
+        return
+    try:
+        uname = f"@{username}" if username else ""
+        _WS_HISTORY.append_row(
+            [
+                _now_str(),
+                str(user_id),
+                uname,
+                action,
+                item,
+                amount_rub,
+                payment_method,
+                status,
+            ],
+            value_input_option="USER_ENTERED",
+        )
+    except Exception as e:
+        logging.warning("Не удалось записать строку в лист «%s»: %s", SHEET_HISTORY, e)
 
 
 def get_balance(user_id: int) -> dict[str, int]:
+    if _sheets_ready():
+        try:
+            _, row = _find_balance_row(user_id)
+            if not row:
+                return {"comics": 0, "coloring": 0, "audio": 0, "story": 0}
+            return {
+                "comics": _safe_int(row[2]) if len(row) > 2 else 0,
+                "coloring": _safe_int(row[3]) if len(row) > 3 else 0,
+                "audio": _safe_int(row[4]) if len(row) > 4 else 0,
+                "story": _safe_int(row[5]) if len(row) > 5 else 0,
+            }
+        except Exception as e:
+            logging.warning("Ошибка чтения баланса из Google Sheets: %s", e)
+
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute(
             "SELECT comics, coloring, audio, story FROM balances WHERE user_id = ?",
@@ -144,7 +279,41 @@ def get_balance(user_id: int) -> dict[str, int]:
     return {"comics": row[0], "coloring": row[1], "audio": row[2], "story": row[3]}
 
 
-def add_balance(user_id: int, comics: int = 0, coloring: int = 0, audio: int = 0, story: int = 0):
+def add_balance(
+    user_id: int,
+    comics: int = 0,
+    coloring: int = 0,
+    audio: int = 0,
+    story: int = 0,
+    username: str = "",
+):
+    if _sheets_ready():
+        try:
+            row_idx, row = _find_balance_row(user_id)
+            cur_comics = _safe_int(row[2]) if row and len(row) > 2 else 0
+            cur_coloring = _safe_int(row[3]) if row and len(row) > 3 else 0
+            cur_audio = _safe_int(row[4]) if row and len(row) > 4 else 0
+            cur_story = _safe_int(row[5]) if row and len(row) > 5 else 0
+            cur_uname = row[1] if row and len(row) > 1 else ""
+            uname_out = f"@{username}" if username else cur_uname
+
+            new_values = [
+                str(user_id),
+                uname_out,
+                cur_comics + comics,
+                cur_coloring + coloring,
+                cur_audio + audio,
+                cur_story + story,
+                _now_str(),
+            ]
+            if row_idx is not None:
+                _WS_BALANCES.update(range_name=f"A{row_idx}:G{row_idx}", values=[new_values])
+            else:
+                _WS_BALANCES.append_row(new_values, value_input_option="USER_ENTERED")
+            return
+        except Exception as e:
+            logging.warning("Ошибка пополнения баланса в Google Sheets: %s", e)
+
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -161,9 +330,42 @@ def add_balance(user_id: int, comics: int = 0, coloring: int = 0, audio: int = 0
         conn.commit()
 
 
-def spend_balance(user_id: int, item_type: str, amount: int = 1) -> bool:
+def spend_balance(user_id: int, item_type: str, amount: int = 1, username: str = "") -> bool:
     if item_type not in ("comics", "coloring", "audio", "story"):
         return False
+
+    if _sheets_ready():
+        try:
+            row_idx, row = _find_balance_row(user_id)
+            if row_idx is None or not row:
+                return False
+
+            bal = {
+                "comics": _safe_int(row[2]) if len(row) > 2 else 0,
+                "coloring": _safe_int(row[3]) if len(row) > 3 else 0,
+                "audio": _safe_int(row[4]) if len(row) > 4 else 0,
+                "story": _safe_int(row[5]) if len(row) > 5 else 0,
+            }
+            if bal[item_type] < amount:
+                return False
+
+            bal[item_type] -= amount
+            cur_uname = row[1] if len(row) > 1 else ""
+            uname_out = f"@{username}" if username else cur_uname
+            new_values = [
+                str(user_id),
+                uname_out,
+                bal["comics"],
+                bal["coloring"],
+                bal["audio"],
+                bal["story"],
+                _now_str(),
+            ]
+            _WS_BALANCES.update(range_name=f"A{row_idx}:G{row_idx}", values=[new_values])
+            return True
+        except Exception as e:
+            logging.warning("Ошибка списания баланса в Google Sheets: %s", e)
+
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
             f"UPDATE balances SET {item_type} = {item_type} - ? WHERE user_id = ? AND {item_type} >= ?",
@@ -173,16 +375,39 @@ def spend_balance(user_id: int, item_type: str, amount: int = 1) -> bool:
         return cur.rowcount > 0
 
 
-def save_pending_order(order_id: str, data: dict):
+def save_pending_order(order_id: str, data: dict, user_id: int = 0):
+    payload_str = json.dumps(data, ensure_ascii=False)
+    if _sheets_ready():
+        try:
+            _WS_PENDING.append_row(
+                [order_id, str(user_id or data.get("user_id", "")), payload_str, _now_str()],
+                value_input_option="RAW",
+            )
+            return
+        except Exception as e:
+            logging.warning("Ошибка записи заказа в Google Sheets: %s", e)
+
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO pending_orders (order_id, payload_json) VALUES (?, ?)",
-            (order_id, json.dumps(data, ensure_ascii=False)),
+            (order_id, payload_str),
         )
         conn.commit()
 
 
 def pop_pending_order(order_id: str) -> dict | None:
+    if _sheets_ready():
+        try:
+            rows = _WS_PENDING.get_all_values()
+            for idx, row in enumerate(rows[1:], start=2):
+                if row and str(row[0]).strip() == str(order_id).strip():
+                    raw_json = row[2] if len(row) > 2 else ""
+                    _WS_PENDING.delete_rows(idx)
+                    return json.loads(raw_json)
+            return None
+        except Exception as e:
+            logging.warning("Ошибка чтения заказа из Google Sheets: %s", e)
+
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute(
             "SELECT payload_json FROM pending_orders WHERE order_id = ?",
@@ -318,7 +543,10 @@ PRODUCTS = {
     },
     "coloring": {
         "title": "🖍 Персональная раскраска (4 листа)",
-        "extra_points": "5. Что должно быть на картинках (например: динозавры, космос, принцессы, футбол, машины, волшебный лес)",
+        "extra_points": (
+            "5. Какие сюжеты и детали нарисовать на 4 листах "
+            "(например: футбол, динозавры, космос, принцессы, машины, волшебный лес — цвета указывать не нужно, раскраска чёрно-белая)"
+        ),
     },
 }
 
@@ -503,6 +731,8 @@ async def generate_coloring_plan(survey_text: str, pages_count: int = COLORING_P
         "    - prompt_en: описание ОДНОЙ крупной, вертикальной (portrait) сцены на английском во весь лист "
         "(главный герой крупным планом с выразительным лицом и обеими руками в естественных позах + тема из анкеты; "
         "достаточно крупных деталей для интересного раскрашивания; "
+        "если есть динозавры — обязательно укажи cute friendly eyes with clear pupils; "
+        "если есть футбольный мяч — укажи classic soccer ball with neat pentagon and hexagon panels; "
         "без текста, букв, цифр, логотипов и защищённых персонажей Marvel/DC/Disney).\n"
         "Верни ТОЛЬКО валидный JSON."
     )
@@ -1013,6 +1243,9 @@ def build_pdf_bytes(images: list[Image.Image]) -> bytes:
 # ==================== ВЫПОЛНЕНИЕ ЗАКАЗА ====================
 
 async def fulfill_order(message: Message, key: str, survey_text: str, story_count: int = 1):
+    user_id = message.from_user.id if message.from_user else 0
+    username = message.from_user.username if message.from_user else ""
+
     if key == "story":
         if story_count == 1:
             wait_msg = await message.answer(
@@ -1044,8 +1277,10 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 await message.answer(prefix + story, reply_markup=markup)
 
             await wait_msg.delete()
+            log_history(user_id, username, "Выдан заказ", f"Текстовая сказка x{story_count}", 0, "Генерация", "Готово")
         except Exception as e:
             logging.exception("Story generation failed")
+            log_history(user_id, username, "Ошибка генерации", f"Текстовая сказка x{story_count}", 0, "Генерация", str(e)[:120])
             await wait_msg.edit_text(
                 f"Не удалось создать сказку ({e}).\n"
                 "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
@@ -1080,8 +1315,10 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 caption=f"🎧 {first_line}\nПриятного прослушивания и добрых снов!",
                 reply_markup=audio_result_kb(story_id),
             )
+            log_history(user_id, username, "Выдан заказ", "Аудиосказка", 0, "Генерация", "Готово")
         except Exception as e:
             logging.exception("Audio story generation failed")
+            log_history(user_id, username, "Ошибка генерации", "Аудиосказка", 0, "Генерация", str(e)[:120])
             await wait_msg.edit_text(
                 f"Не удалось создать аудиосказку ({e}).\n"
                 "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
@@ -1115,8 +1352,10 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 coloring_prompt = (
                     "High-quality vertical portrait printable coloring book page, black and white ink line art ONLY, "
                     "filling the entire vertical page composition nicely. Pure white background, clean crisp black outlines, "
-                    "expressive friendly face with clear eyes, eyebrows, nose and smile, anatomically correct arms and hands with 5 fingers, "
+                    "expressive friendly face with clear eyes, pupils, eyebrows, nose and smile, anatomically correct arms and hands with 5 fingers, "
                     "nice bold lines with medium detail suitable for coloring with pencils or markers. "
+                    "If dinosaurs or animals appear, draw cute friendly eyes with clear black pupils and white highlight dots (never blank or creepy eyes). "
+                    "If a soccer ball/football appears, draw a clean round ball with accurate pentagon and hexagon panels (white uncolored outlines only). "
                     "NO colors, NO shading, NO gray fills, NO hatching, NO text, NO letters, NO numbers. "
                     f"MAIN CHARACTER (STRICTLY keep the exact same gender, age, hairstyle and clothes on every page): {hero_en}. "
                     f"SCENE: {scene_en}."
@@ -1155,8 +1394,10 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 caption=f"🖨 Готово! Ваша раскраска ({total} листа A4) — можно сразу отправлять на печать.",
                 reply_markup=main_menu(),
             )
+            log_history(user_id, username, "Выдан заказ", f"Раскраска ({total} листа)", 0, "Генерация", "Готово")
         except Exception as e:
             logging.exception("Coloring generation failed")
+            log_history(user_id, username, "Ошибка генерации", "Раскраска", 0, "Генерация", str(e)[:120])
             await wait_msg.edit_text(
                 f"Не удалось создать раскраску ({e}).\n"
                 "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
@@ -1194,7 +1435,7 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
             cover_prompt = (
                 "ONE single full-bleed vertical book cover illustration, NOT a comic page, "
                 "NO panels, NO grid, NO collage, NO split screen, NO inset frames. "
-                f"STYLE: {FIXED_COMIC_STYLE_EN}. "
+                f"STYLE: {FIXED_COMIC_STYLE_EN}. {DETAIL_QUALITY_EN} "
                 f"CHARACTERS AND PROPS: {chars_block}. "
                 f"SCENE: {script.get('cover_prompt_en', '')}.{no_text_suffix}"
             )
@@ -1227,7 +1468,7 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                     "1 wide horizontal panel occupying the top 34% of the page height spanning the full width, "
                     "and below it a symmetrical 2x2 grid of 4 equal rectangular panels occupying the bottom 66% of the page height. "
                     "Every single panel (including the top wide panel) has a neat straight black border and thin white gutters separating them. "
-                    f"STYLE: {FIXED_COMIC_STYLE_EN}. "
+                    f"STYLE: {FIXED_COMIC_STYLE_EN}. {DETAIL_QUALITY_EN} "
                     f"CHARACTERS AND PROPS: {chars_block}. "
                     + " ".join(panel_descs)
                     + no_text_suffix
@@ -1270,8 +1511,11 @@ async def fulfill_order(message: Message, key: str, survey_text: str, story_coun
                 caption=f"📄 Ваш готовый комикс ({len(page_imgs)} стр. + обложка) в формате A4!",
                 reply_markup=main_menu(),
             )
+            comic_kind = "Комикс в подарок" if key == "gift" else "Комикс «Мотивация»"
+            log_history(user_id, username, "Выдан заказ", f"{comic_kind} ({len(page_imgs)} стр.)", 0, "Генерация", "Готово")
         except Exception as e:
             logging.exception("Comic generation failed")
+            log_history(user_id, username, "Ошибка генерации", f"Комикс ({key})", 0, "Генерация", str(e)[:120])
             await wait_msg.edit_text(
                 f"Не удалось создать комикс ({e}).\n"
                 "Пожалуйста, напишите @VarVar1911 для бесплатной повторной генерации.",
@@ -1360,10 +1604,14 @@ async def buy_pack(callback: CallbackQuery):
         await callback.answer("Пакет не найден.", show_alert=True)
         return
 
+    user_id = callback.from_user.id
+    username = callback.from_user.username or ""
+
     # Тестовый режим (пока PAYMENT_PROVIDER_TOKEN не задан)
     if not PAYMENT_PROVIDER_TOKEN:
-        add_balance(callback.from_user.id, **pack["credits"])
-        bal = get_balance(callback.from_user.id)
+        add_balance(user_id, username=username, **pack["credits"])
+        log_history(user_id, username, "Начисление абонемента", pack["title"], pack["price_rub"], "Тестовый режим", "Зачислено")
+        bal = get_balance(user_id)
         await callback.message.answer(
             f"✅ [Тестовый режим] Пакет «{pack['title']}» зачислен!\n\n"
             "📊 Ваш обновлённый баланс:\n"
@@ -1374,11 +1622,16 @@ async def buy_pack(callback: CallbackQuery):
         return
 
     order_id = uuid.uuid4().hex[:12]
-    save_pending_order(order_id, {
-        "type": "pack",
-        "pack_id": pack_id,
-        "user_id": callback.from_user.id,
-    })
+    save_pending_order(
+        order_id,
+        {
+            "type": "pack",
+            "pack_id": pack_id,
+            "user_id": user_id,
+            "username": username,
+        },
+        user_id=user_id,
+    )
 
     await callback.message.answer_invoice(
         title=f"Абонемент: {pack['title']}"[:32],
@@ -1433,11 +1686,16 @@ async def pick_product(callback: CallbackQuery, state: FSMContext):
     await state.update_data(product_key=key, product_title=product["title"], story_count=0)
     await state.set_state(OrderState.waiting_survey)
 
+    if key == "coloring":
+        point2 = "2. Внешность (причёска, длина волос, одежда — без цветов)"
+    else:
+        point2 = "2. Внешность (волосы, глаза, причёска, одежда)"
+
     await callback.message.answer(
         f"Отличный выбор: {product['title']}!\n"
         "Заполните анкету одним сообщением (фото не нужно):\n\n"
         "1. Имя, возраст и пол ребёнка\n"
-        "2. Внешность (волосы, глаза, причёска, одежда)\n"
+        f"{point2}\n"
         "3. Характер и увлечения\n"
         "4. Любимая игрушка или животное\n"
         f"{product['extra_points']}\n\n"
@@ -1471,6 +1729,9 @@ async def got_survey(message: Message, state: FSMContext):
     survey_text = message.text or ""
     await state.clear()
 
+    user_id = message.from_user.id
+    username = message.from_user.username or ""
+
     # 1. Проверяем баланс абонемента и списываем автоматически, если хватает
     if key in ("gift", "motiv"):
         credit_key, credit_amount, credit_label = "comics", 1, "1 комикс"
@@ -1481,8 +1742,9 @@ async def got_survey(message: Message, state: FSMContext):
     else:
         credit_key, credit_amount, credit_label = "story", story_count, f"{story_count} сказ."
 
-    if spend_balance(message.from_user.id, credit_key, credit_amount):
-        bal = get_balance(message.from_user.id)
+    if spend_balance(user_id, credit_key, credit_amount, username=username):
+        bal = get_balance(user_id)
+        log_history(user_id, username, "Списание с абонемента", product_title, 0, "Абонемент", "Списано")
         await message.answer(
             f"🎟 Списано с вашего абонемента: {credit_label}\n"
             f"Осталось на балансе: {bal[credit_key]} шт."
@@ -1492,6 +1754,7 @@ async def got_survey(message: Message, state: FSMContext):
 
     # 2. Если баланса нет и токен ЮKassa не задан — запускаем генерацию в тестовом режиме
     if not PAYMENT_PROVIDER_TOKEN:
+        log_history(user_id, username, "Новый заказ", product_title, 0, "Тестовый режим", "В работе")
         await fulfill_order(message, key, survey_text, story_count=story_count)
         return
 
@@ -1499,12 +1762,20 @@ async def got_survey(message: Message, state: FSMContext):
     price_key = "story_1" if (key == "story" and story_count == 1) else ("story_3" if key == "story" else key)
     price_rub = PRODUCT_PRICES_RUB.get(price_key, 399)
     order_id = uuid.uuid4().hex[:12]
-    save_pending_order(order_id, {
-        "type": "order",
-        "key": key,
-        "survey_text": survey_text,
-        "story_count": story_count,
-    })
+    save_pending_order(
+        order_id,
+        {
+            "type": "order",
+            "key": key,
+            "survey_text": survey_text,
+            "story_count": story_count,
+            "user_id": user_id,
+            "username": username,
+            "product_title": product_title,
+            "price_rub": price_rub,
+        },
+        user_id=user_id,
+    )
 
     await message.answer_invoice(
         title=product_title[:32],
@@ -1526,7 +1797,11 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 async def process_successful_payment(message: Message):
     order_id = message.successful_payment.invoice_payload
     order = pop_pending_order(order_id)
+    user_id = message.from_user.id
+    username = message.from_user.username or ""
+
     if not order:
+        log_history(user_id, username, "Оплата без заказа", order_id, 0, "ЮKassa", "Проверить вручную")
         await message.answer(
             "Оплата получена, но данные заказа не найдены. "
             "Пожалуйста, напишите @VarVar1911 — мы сразу всё проверим и выполним!",
@@ -1537,9 +1812,11 @@ async def process_successful_payment(message: Message):
     if order.get("type") == "pack":
         pack = SUBSCRIPTION_PACKS.get(order.get("pack_id"))
         if pack:
-            user_id = order.get("user_id", message.from_user.id)
-            add_balance(user_id, **pack["credits"])
-            bal = get_balance(user_id)
+            target_uid = order.get("user_id", user_id)
+            target_uname = order.get("username", username)
+            add_balance(target_uid, username=target_uname, **pack["credits"])
+            log_history(target_uid, target_uname, "Покупка абонемента", pack["title"], pack["price_rub"], "ЮKassa", "Оплачено")
+            bal = get_balance(target_uid)
             await message.answer(
                 f"✅ Оплата прошла! Пакет «{pack['title']}» зачислен на ваш баланс.\n\n"
                 "📊 Ваш текущий баланс:\n"
@@ -1549,6 +1826,15 @@ async def process_successful_payment(message: Message):
             )
             return
 
+    log_history(
+        user_id,
+        username,
+        "Оплата заказа",
+        order.get("product_title", order.get("key", "Заказ")),
+        order.get("price_rub", 0),
+        "ЮKassa",
+        "Оплачено",
+    )
     await fulfill_order(
         message,
         key=order["key"],
