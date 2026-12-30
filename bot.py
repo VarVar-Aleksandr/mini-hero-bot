@@ -634,12 +634,12 @@ def offer_line() -> str:
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🎉 Комикс в подарок", callback_data="pick:gift")],
-            [InlineKeyboardButton(text="🦸 Комикс «Мотивация»", callback_data="pick:motiv")],
+            [InlineKeyboardButton(text=f"🎉 Комикс в подарок — {PRODUCT_PRICES_RUB['gift']} ₽", callback_data="pick:gift")],
+            [InlineKeyboardButton(text=f"🦸 Комикс «Мотивация» — {PRODUCT_PRICES_RUB['motiv']} ₽", callback_data="pick:motiv")],
             [InlineKeyboardButton(text=f"🖍 Раскраска (4 листа) — {PRODUCT_PRICES_RUB['coloring']} ₽", callback_data="pick:coloring")],
-            [InlineKeyboardButton(text="📖 Сказка (текст)", callback_data="pick:story")],
-            [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
-            [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
+            [InlineKeyboardButton(text=f"📖 Сказка (текст) — от {PRODUCT_PRICES_RUB['story_1']} ₽", callback_data="pick:story")],
+            [InlineKeyboardButton(text=f"🎧 Сказка (аудио) — {PRODUCT_PRICES_RUB['audio']} ₽", callback_data="pick:audio")],
+            [InlineKeyboardButton(text="🎟 Абонементы — от 990 ₽", callback_data="pick:club")],
             [InlineKeyboardButton(text="⭐ Отзывы и примеры", url=REVIEWS_CHANNEL_URL)],
             [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
         ]
@@ -1707,6 +1707,43 @@ async def cmd_reset(message: Message, state: FSMContext):
     await message.answer(
         "Вы в главном меню ✨ Выберите формат ниже:",
         reply_markup=main_menu(),
+    )
+
+
+@dp.message(Command("give"))
+async def cmd_give(message: Message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) != 4:
+        await message.answer(
+            "Использование команды:\n"
+            "`/give user_id тип количество`\n\n"
+            "Доступные типы: `comics`, `coloring`, `audio`, `story`\n"
+            "Пример: `/give 123456789 comics 1`",
+            parse_mode="Markdown",
+        )
+        return
+
+    target_uid_str, item_type, amount_str = parts[1], parts[2].lower(), parts[3]
+    if not target_uid_str.isdigit() or not amount_str.isdigit():
+        await message.answer("user_id и количество должны быть числами.")
+        return
+    if item_type not in ("comics", "coloring", "audio", "story"):
+        await message.answer("Неверный тип. Используй: `comics`, `coloring`, `audio` или `story`.", parse_mode="Markdown")
+        return
+
+    target_uid = int(target_uid_str)
+    amount = int(amount_str)
+    add_balance(target_uid, **{item_type: amount})
+    bal = get_balance(target_uid)
+    log_history(target_uid, "", "Выдача админом", f"{item_type} x{amount}", 0, "Промо /give", "Зачислено")
+
+    await message.answer(
+        f"✅ Начислено пользователю `{target_uid}`: {item_type} +{amount}\n\n"
+        f"Текущий баланс:\n{format_balance_text(bal)}",
+        parse_mode="Markdown",
     )
 
 
