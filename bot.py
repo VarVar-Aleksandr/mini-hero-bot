@@ -399,7 +399,7 @@ def spend_balance(user_id: int, item_type: str, amount: int = 1, username: str =
                 return False
 
             bal[item_type] -= amount
-            cur_uname = row[1] if len(row) > 1 else ""
+            cur_uname = row[1] if row and len(row) > 1 else ""
             uname_out = f"@{username}" if username else cur_uname
             new_values = [
                 str(user_id),
@@ -636,7 +636,7 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
             [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
-            [InlineKeyboardButton(text="🔄 Перезапустить бота", callback_data="back_main")],
+            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_main")],
         ]
     )
 
@@ -645,7 +645,7 @@ def after_order_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="⭐ Оставить отзыв", callback_data="leave_review")],
-            [InlineKeyboardButton(text="🔄 В главное меню", callback_data="back_main")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")],
         ]
     )
 
@@ -659,14 +659,14 @@ def club_menu() -> InlineKeyboardMarkup:
                 callback_data=f"buy_pack:{pack_id}",
             )
         ])
-    rows.append([InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
         ]
     )
 
@@ -676,7 +676,7 @@ def story_tariff_menu() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text=f"📖 Пробная сказка — {PRODUCT_PRICES_RUB['story_1']} ₽", callback_data="story_mode:1")],
             [InlineKeyboardButton(text=f"📚 Сборник из 3 сказок — {PRODUCT_PRICES_RUB['story_3']} ₽", callback_data="story_mode:3")],
-            [InlineKeyboardButton(text="🔄 Начать заново", callback_data="back_main")],
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
         ]
     )
 
@@ -1691,7 +1691,7 @@ async def cmd_start(message: Message, state: FSMContext):
 async def cmd_reset(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Бот перезапущен ✨ Начинаем с чистого листа — выберите формат ниже:",
+        "Вы в главном меню ✨ Выберите формат ниже:",
         reply_markup=main_menu(),
     )
 
@@ -1700,7 +1700,7 @@ async def cmd_reset(message: Message, state: FSMContext):
 async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
-        "Начинаем сначала ✨ Выберите формат ниже:",
+        "Вы в главном меню ✨ Выберите формат ниже:",
         reply_markup=main_menu(),
     )
     await callback.answer()
