@@ -60,6 +60,8 @@ TTS_VOICE = "sarah"
 IMAGE_MODEL = "recraft/recraft-v4.1-flash-v2"
 
 BOT_USERNAME = "@TvoyMiniHeroBot"
+REVIEWS_CHANNEL_ID = "@TvoyMiniHero_otzyvy"
+REVIEWS_CHANNEL_URL = "https://t.me/TvoyMiniHero_otzyvy"
 
 # Названия листов в Google Таблице
 SHEET_BALANCES = "Балансы"
@@ -128,6 +130,9 @@ OFFER_URL = "https://telegra.ph/Publichnaya-oferta-servisa-Tvoj-mini-geroj-12-28
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
+# Временное хранилище отзывов на модерации
+PENDING_REVIEWS: dict[str, dict] = {}
+
 _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _RESOLVED_FONT_BOLD: str | None = None
 _RESOLVED_FONT_REG: str | None = None
@@ -154,11 +159,11 @@ async def with_retry(coro_factory, retries: int = 1, delay_sec: float = 4.0):
     raise last_exc
 
 
-async def notify_admin(text: str):
+async def notify_admin(text: str, reply_markup: InlineKeyboardMarkup | None = None):
     if not ADMIN_CHAT_ID:
         return
     try:
-        await bot.send_message(ADMIN_CHAT_ID, text[:4000])
+        await bot.send_message(ADMIN_CHAT_ID, text[:4000], reply_markup=reply_markup)
     except Exception as e:
         logging.warning("Не удалось отправить уведомление админу: %s", e)
 
@@ -635,8 +640,8 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📖 Сказка (текст)", callback_data="pick:story")],
             [InlineKeyboardButton(text="🎧 Сказка (аудио)", callback_data="pick:audio")],
             [InlineKeyboardButton(text="🎟 Абонементы", callback_data="pick:club")],
+            [InlineKeyboardButton(text="⭐ Отзывы и примеры", url=REVIEWS_CHANNEL_URL)],
             [InlineKeyboardButton(text="ℹ️ Информация", callback_data="pick:info")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_main")],
         ]
     )
 
@@ -646,6 +651,15 @@ def after_order_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="⭐ Оставить отзыв", callback_data="leave_review")],
             [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")],
+        ]
+    )
+
+
+def review_moderation_kb(review_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Опубликовать в канал", callback_data=f"pub_review:{review_id}")],
+            [InlineKeyboardButton(text="❌ Не публиковать", callback_data=f"skip_review:{review_id}")],
         ]
     )
 
@@ -1710,8 +1724,8 @@ async def back_main(callback: CallbackQuery, state: FSMContext):
 async def leave_review_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(ReviewState.waiting_review)
     await callback.message.answer(
-        "⭐ Напишите пару слов о том, как вам и ребёнку понравился заказ!\n"
-        "Можно приложить фото распечатанной страницы (необязательно).",
+        "⭐ Оставьте, пожалуйста, короткий отзыв — это очень помогает нам расти и становиться лучше для вас!\n"
+        "Можно также приложить фото распечатанной страницы.",
         reply_markup=restart_kb(),
     )
     await callback.answer()
@@ -1722,8 +1736,9 @@ async def got_review(message: Message, state: FSMContext):
     user_id = message.from_user.id if message.from_user else 0
     username = message.from_user.username if message.from_user else ""
     review_text = (message.text or message.caption or "").strip()
+    photo_file_id = message.photo[-1].file_id if message.photo else None
 
-    if not review_text and not message.photo:
+    if not review_text and not photo_file_id:
         await message.answer(
             "Пожалуйста, отправьте отзыв текстом (можно с фото).",
             reply_markup=restart_kb(),
@@ -1731,28 +1746,101 @@ async def got_review(message: Message, state: FSMContext):
         return
 
     await state.clear()
-    log_history(user_id, username, "Отзыв", (review_text or "Фото-отзыв")[:120], 0, "Отзыв", "Получен")
+    log_history(user_id, username, "Отзыв", (review_text or "Фото-отзыв")[:120], 0, "Отзыв", "На модерации")
+
+    review_id = uuid.uuid4().hex[:10]
+    PENDING_REVIEWS[review_id] = {
+        "text": review_text,
+        "photo_file_id": photo_file_id,
+    }
+    mod_kb = review_moderation_kb(review_id)
 
     header = (
-        f"⭐ Новый отзыв!\n"
+        f"⭐ Новый отзыв (на модерацию)\n"
         f"От: {user_id} (@{username or 'без_юзернейма'})\n\n"
     )
-    if message.photo:
+    if photo_file_id:
         try:
             await bot.send_photo(
                 ADMIN_CHAT_ID,
-                photo=message.photo[-1].file_id,
+                photo=photo_file_id,
                 caption=(header + review_text)[:1000],
+                reply_markup=mod_kb,
             )
         except Exception as e:
             logging.warning("Не удалось переслать фото-отзыв админу: %s", e)
     else:
-        await notify_admin(header + review_text)
+        await notify_admin(header + review_text, reply_markup=mod_kb)
 
     await message.answer(
         "Спасибо большое за отзыв! Нам очень приятно ✨",
         reply_markup=main_menu(),
     )
+
+
+@dp.callback_query(F.data.startswith("pub_review:"))
+async def publish_review(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_CHAT_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    review_id = callback.data.split(":", 1)[1]
+    review = PENDING_REVIEWS.pop(review_id, None)
+    if not review:
+        await callback.answer("Этот отзыв уже обработан или бот перезапускался.", show_alert=True)
+        return
+
+    body_text = (review.get("text") or "").strip()
+    photo_id = review.get("photo_file_id")
+
+    if body_text:
+        channel_post = (
+            "⭐ Отзыв о сервисе «Твой мини-герой»\n\n"
+            f"«{body_text}»\n\n"
+            f"Создать историю для своего ребёнка → {BOT_USERNAME}"
+        )
+    else:
+        channel_post = (
+            "⭐ Фото-отзыв о сервисе «Твой мини-герой»\n\n"
+            f"Создать историю для своего ребёнка → {BOT_USERNAME}"
+        )
+
+    try:
+        if photo_id:
+            await bot.send_photo(
+                REVIEWS_CHANNEL_ID,
+                photo=photo_id,
+                caption=channel_post[:1000],
+            )
+        else:
+            await bot.send_message(
+                REVIEWS_CHANNEL_ID,
+                channel_post[:4000],
+            )
+
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(f"✅ Отзыв опубликован в {REVIEWS_CHANNEL_ID}!")
+        await callback.answer("Опубликовано!")
+    except Exception as e:
+        PENDING_REVIEWS[review_id] = review
+        logging.exception("Failed to publish review to channel")
+        await callback.answer(
+            f"Не удалось опубликовать ({e}). Проверь, что бот добавлен в админы канала с правом публикации.",
+            show_alert=True,
+        )
+
+
+@dp.callback_query(F.data.startswith("skip_review:"))
+async def skip_review(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_CHAT_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    review_id = callback.data.split(":", 1)[1]
+    PENDING_REVIEWS.pop(review_id, None)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer("❌ Отзыв скрыт (не опубликован).")
+    await callback.answer("Пропущено.")
 
 
 @dp.callback_query(F.data == "pick:info")
@@ -1766,6 +1854,7 @@ async def pick_info(callback: CallbackQuery, state: FSMContext):
         "раскраска (4 листа A4) — около 1 минуты, "
         "а полноценный комикс (обложка + 5–6 страниц) — за 1–3 минуты.\n\n"
         "💬 Вопросы и поддержка: Александр @VarVar1911\n"
+        f"⭐ Отзывы и примеры: {REVIEWS_CHANNEL_URL}\n"
         f"📄 {offer_line()}",
         reply_markup=restart_kb(),
     )
