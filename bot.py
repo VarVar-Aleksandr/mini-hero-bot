@@ -631,6 +631,23 @@ def offer_line() -> str:
     return "Публичная оферта: будет добавлена перед запуском оплат."
 
 
+def main_menu_text(with_greeting: bool = False) -> str:
+    head = (
+        "Привет! Я — «Твой мини-герой» ✨\n"
+        if with_greeting
+        else "🏠 Главное меню — «Твой мини-герой»\n"
+    )
+    return (
+        f"{head}"
+        "Создаю персональные истории, где главным героем становится ваш ребёнок — нужно просто заполнить короткую анкету (фото не требуется).\n\n"
+        "• Сказки и аудиосказки — 15–60 сек.\n"
+        "• Раскраска (4 листа PDF A4) — ~1 мин.\n"
+        "• Комикс (обложка + 5–6 стр. PDF A4) — 1–3 мин.\n\n"
+        "Выберите формат ниже 👇\n\n"
+        f"Продолжая пользоваться ботом, вы соглашаетесь с условиями оферты. {offer_line()}"
+    )
+
+
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1693,11 +1710,9 @@ async def fulfill_order(
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Привет! Я — «Твой мини-герой» ✨\n"
-        "Создаю персональные детские сказки, раскраски и комиксы по вашей анкете.\n\n"
-        "Выберите формат ниже:\n\n"
-        f"Продолжая пользоваться ботом, вы соглашаетесь с условиями оферты. {offer_line()}",
+        main_menu_text(with_greeting=True),
         reply_markup=main_menu(),
+        disable_web_page_preview=True,
     )
 
 
@@ -1705,8 +1720,9 @@ async def cmd_start(message: Message, state: FSMContext):
 async def cmd_reset(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Вы в главном меню ✨ Выберите формат ниже:",
+        main_menu_text(with_greeting=False),
         reply_markup=main_menu(),
+        disable_web_page_preview=True,
     )
 
 
@@ -1751,8 +1767,9 @@ async def cmd_give(message: Message):
 async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
-        "Вы в главном меню ✨ Выберите формат ниже:",
+        main_menu_text(with_greeting=False),
         reply_markup=main_menu(),
+        disable_web_page_preview=True,
     )
     await callback.answer()
 
