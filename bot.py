@@ -42,6 +42,11 @@ PROXYAPI_KEY = os.getenv("PROXYAPI_KEY")
 PAYMENT_PROVIDER_TOKEN = os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
+# Временная ручная оплата по СБП (работает, пока PAYMENT_PROVIDER_TOKEN пустой)
+SBP_PHONE = os.getenv("SBP_PHONE", "89067823421").strip()
+SBP_BANK = os.getenv("SBP_BANK", "Альфа-Банк").strip()
+SBP_RECIPIENT = os.getenv("SBP_RECIPIENT", "Александр В.").strip()
+
 GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
 GOOGLE_CREDS_JSON = os.getenv("GOOGLE_CREDS_JSON", "").strip()
 
@@ -475,6 +480,90 @@ def pop_pending_order(order_id: str) -> dict | None:
         return json.loads(row[0])
     except Exception:
         return None
+
+
+def get_pending_order(order_id: str) -> dict | None:
+    if _sheets_ready():
+        try:
+            rows = _WS_PENDING.get_all_values()
+            for row in rows[1:]:
+                if row and str(row[0]).strip() == str(order_id).strip():
+                    raw_json = row[2] if len(row) > 2 else ""
+                    return json.loads(raw_json)
+            return None
+        except Exception as e:
+            logging.warning("Ошибка чтения заказа из Google Sheets: %s", e)
+
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM pending_orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+class _UserProxy:
+    def __init__(self, user_id: int, username: str = ""):
+        self.id = user_id
+        self.username = username
+
+
+class _MessageProxy:
+    """Позволяет вызывать fulfill_order() от имени админа, но отправлять всё клиенту."""
+    def __init__(self, user_id: int, username: str = ""):
+        self.from_user = _UserProxy(user_id, username)
+        self.chat_id = user_id
+
+    async def answer(self, text: str, **kwargs):
+        return await bot.send_message(self.chat_id, text, **kwargs)
+
+    async def answer_audio(self, **kwargs):
+        return await bot.send_audio(self.chat_id, **kwargs)
+
+    async def answer_media_group(self, **kwargs):
+        return await bot.send_media_group(self.chat_id, **kwargs)
+
+    async def answer_document(self, **kwargs):
+        return await bot.send_document(self.chat_id, **kwargs)
+
+
+def sbp_client_kb(order_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Я оплатил", callback_data=f"sbp_paid:{order_id}")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=f"sbp_cancel:{order_id}")],
+        ]
+    )
+
+
+def sbp_admin_kb(order_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить оплату", callback_data=f"sbp_ok:{order_id}")],
+            [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"sbp_no:{order_id}")],
+        ]
+    )
+
+
+async def send_sbp_instructions(message: Message, order_id: str, title: str, price_rub: int):
+    await message.answer(
+        f"💳 Оплата заказа по СБП\n\n"
+        f"• Товар: {title}\n"
+        f"• Сумма: {price_rub} ₽\n"
+        f"• Телефон: `{SBP_PHONE}`\n"
+        f"• Банк: {SBP_BANK}\n"
+        f"• Получатель: {SBP_RECIPIENT}\n"
+        f"• Комментарий к переводу: `{order_id}`\n\n"
+        "После перевода нажмите кнопку «✅ Я оплатил» ниже — мы проверим поступление "
+        "и сразу запустим выполнение заказа!",
+        parse_mode="Markdown",
+        reply_markup=sbp_client_kb(order_id),
+    )
 
 
 def format_balance_text(bal: dict[str, int]) -> str:
@@ -1949,6 +2038,25 @@ async def buy_pack(callback: CallbackQuery):
     username = callback.from_user.username or ""
 
     if not PAYMENT_PROVIDER_TOKEN:
+        if SBP_PHONE:
+            order_id = uuid.uuid4().hex[:8]
+            save_pending_order(
+                order_id,
+                {
+                    "type": "pack",
+                    "pack_id": pack_id,
+                    "user_id": user_id,
+                    "username": username,
+                    "product_title": f"Абонемент: {pack['title']}",
+                    "price_rub": pack["price_rub"],
+                },
+                user_id=user_id,
+            )
+            log_history(user_id, username, "Ожидает оплаты СБП", pack["title"], pack["price_rub"], "СБП", "Создан")
+            await send_sbp_instructions(callback.message, order_id, f"Абонемент «{pack['title']}»", pack["price_rub"])
+            await callback.answer()
+            return
+
         add_balance(user_id, username=username, **pack["credits"])
         log_history(user_id, username, "Начисление абонемента", pack["title"], pack["price_rub"], "Тестовый режим", "Зачислено")
         bal = get_balance(user_id)
@@ -2085,8 +2193,30 @@ async def got_survey(message: Message, state: FSMContext):
         await fulfill_order(message, key, survey_text, story_count=story_count, refund_on_fail=True)
         return
 
-    # 2. Если баланса нет и токен ЮKassa не задан — запускаем генерацию в тестовом режиме
+    # 2. Если баланса нет и токен ЮKassa не задан — ручной СБП (или тестовый режим, если SBP_PHONE пустой)
     if not PAYMENT_PROVIDER_TOKEN:
+        if SBP_PHONE:
+            price_key = "story_1" if (key == "story" and story_count == 1) else ("story_3" if key == "story" else key)
+            price_rub = PRODUCT_PRICES_RUB.get(price_key, 399)
+            order_id = uuid.uuid4().hex[:8]
+            save_pending_order(
+                order_id,
+                {
+                    "type": "order",
+                    "key": key,
+                    "survey_text": survey_text,
+                    "story_count": story_count,
+                    "user_id": user_id,
+                    "username": username,
+                    "product_title": product_title,
+                    "price_rub": price_rub,
+                },
+                user_id=user_id,
+            )
+            log_history(user_id, username, "Ожидает оплаты СБП", product_title, price_rub, "СБП", "Создан")
+            await send_sbp_instructions(message, order_id, product_title, price_rub)
+            return
+
         log_history(user_id, username, "Новый заказ", product_title, 0, "Тестовый режим", "В работе")
         await fulfill_order(message, key, survey_text, story_count=story_count, refund_on_fail=False)
         return
@@ -2192,6 +2322,139 @@ async def process_successful_payment(message: Message):
         story_count=order.get("story_count", 1),
         refund_on_fail=True,
     )
+
+
+@dp.callback_query(F.data.startswith("sbp_paid:"))
+async def sbp_paid(callback: CallbackQuery):
+    order_id = callback.data.split(":", 1)[1]
+    order = get_pending_order(order_id)
+    if not order:
+        await callback.answer("Заказ не найден или уже обработан.", show_alert=True)
+        return
+
+    user_id = order.get("user_id", callback.from_user.id)
+    username = order.get("username", callback.from_user.username or "")
+    title = order.get("product_title", order.get("key", "Заказ"))
+    price_rub = order.get("price_rub", 0)
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(
+        f"⏳ Спасибо! Заявка по заказу `{order_id}` отправлена на проверку.\n"
+        "Обычно это занимает пару минут — как только подтвердим перевод, заказ сразу запустится!",
+        parse_mode="Markdown",
+        reply_markup=restart_kb(),
+    )
+    await notify_admin(
+        f"💸 Проверка оплаты СБП\n"
+        f"Код заказа: {order_id}\n"
+        f"Клиент: {user_id} (@{username or 'без_юзернейма'})\n"
+        f"Товар: {title}\n"
+        f"Сумма: {price_rub} ₽",
+        reply_markup=sbp_admin_kb(order_id),
+    )
+    await callback.answer("Уведомление отправлено!")
+
+
+@dp.callback_query(F.data.startswith("sbp_cancel:"))
+async def sbp_cancel(callback: CallbackQuery):
+    order_id = callback.data.split(":", 1)[1]
+    pop_pending_order(order_id)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(
+        "Оплата отменена. Вы можете выбрать другой формат в главном меню 👇",
+        reply_markup=main_menu(),
+    )
+    await callback.answer("Отменено")
+
+
+@dp.callback_query(F.data.startswith("sbp_ok:"))
+async def sbp_confirm(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_CHAT_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    order_id = callback.data.split(":", 1)[1]
+    order = pop_pending_order(order_id)
+    if not order:
+        await callback.answer("Этот заказ уже обработан.", show_alert=True)
+        return
+
+    target_uid = order.get("user_id")
+    target_uname = order.get("username", "")
+    price_rub = order.get("price_rub", 0)
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    if order.get("type") == "pack":
+        pack = SUBSCRIPTION_PACKS.get(order.get("pack_id"))
+        if pack:
+            add_balance(target_uid, username=target_uname, **pack["credits"])
+            log_history(target_uid, target_uname, "Покупка абонемента", pack["title"], pack["price_rub"], "СБП", "Оплачено")
+            bal = get_balance(target_uid)
+            await bot.send_message(
+                target_uid,
+                f"✅ Оплата по заказу `{order_id}` подтверждена! Пакет «{pack['title']}» зачислен.\n\n"
+                "📊 Ваш текущий баланс:\n"
+                f"{format_balance_text(bal)}\n\n"
+                "Выбирайте любой формат в меню — единицы спишутся автоматически!",
+                parse_mode="Markdown",
+                reply_markup=main_menu(),
+            )
+        await callback.message.answer(f"✅ Заказ {order_id} подтверждён, абонемент зачислен клиенту.")
+        await callback.answer("Подтверждено!")
+        return
+
+    product_title = order.get("product_title", order.get("key", "Заказ"))
+    log_history(target_uid, target_uname, "Оплата заказа", product_title, price_rub, "СБП", "Оплачено")
+    await callback.message.answer(f"✅ Заказ {order_id} подтверждён! Запускаю генерацию для клиента {target_uid}.")
+    await callback.answer("Подтверждено!")
+
+    await bot.send_message(
+        target_uid,
+        f"✅ Оплата по заказу `{order_id}` подтверждена! Начинаю создание вашего заказа.",
+        parse_mode="Markdown",
+    )
+    proxy_msg = _MessageProxy(target_uid, target_uname)
+    asyncio.create_task(
+        fulfill_order(
+            proxy_msg,
+            key=order["key"],
+            survey_text=order["survey_text"],
+            story_count=order.get("story_count", 1),
+            refund_on_fail=True,
+        )
+    )
+
+
+@dp.callback_query(F.data.startswith("sbp_no:"))
+async def sbp_reject(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_CHAT_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    order_id = callback.data.split(":", 1)[1]
+    order = pop_pending_order(order_id)
+    if not order:
+        await callback.answer("Этот заказ уже обработан.", show_alert=True)
+        return
+
+    target_uid = order.get("user_id")
+    target_uname = order.get("username", "")
+    title = order.get("product_title", order.get("key", "Заказ"))
+    price_rub = order.get("price_rub", 0)
+
+    log_history(target_uid, target_uname, "Отклонён платёж СБП", title, price_rub, "СБП", "Отклонён")
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(f"❌ Заказ {order_id} отклонён.")
+    await callback.answer("Отклонено")
+
+    if target_uid:
+        await bot.send_message(
+            target_uid,
+            f"Мы не нашли поступление по заказу `{order_id}` ({price_rub} ₽).\n"
+            "Если вы уже перевели деньги — напишите, пожалуйста, @VarVar1911 и приложите чек, всё быстро решим!",
+            parse_mode="Markdown",
+            reply_markup=main_menu(),
+        )
 
 
 async def main():
